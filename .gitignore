@@ -7,7 +7,7 @@ dataset_unfixed_bidir/
 experiments/
 
 # 本地教程相关
-*.md
+/REMOTE*
 
 # 环境相关
 .vscode/
