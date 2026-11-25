@@ -4,7 +4,8 @@ dataset_fixed/
 dataset_unfixed_bidir/
 
 # 模型相关
-*.pth.*
+*last_checkpoint.pth
+*.tmp
 
 # 本地教程相关
 *.md
