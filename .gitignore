@@ -9,6 +9,7 @@ experiments/
 
 # 本地教程相关
 /REMOTE*
+/HIGH*
 
 # 环境相关
 .vscode/
