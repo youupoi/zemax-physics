@@ -1,0 +1,21 @@
+{
+  "objective": "unsupervised wavefront-shape reconstruction; piston removed by pupil-mean gauge",
+  "lambda_l1": 0.0,
+  "lambda_phy": 1,
+  "lambda_tv": 0.2,
+  "epochs_requested": 80,
+  "batch_size": 4,
+  "checkpoint_interval_steps": 25,
+  "learning_rate": 0.0001,
+  "model_features": 48,
+  "device": "cuda",
+  "resume_supported": true,
+  "resume_behavior": "auto-resume from the latest atomic checkpoint in this output directory",
+  "knife_boundary_mode": "strict comparison of float64 coordinate grids and original float64 knife positions",
+  "physics_input_dtype_contract": "stored intensity float64; network-normalized intensity float32; knife position float64",
+  "input_mean_train_only": 0.6709126802688355,
+  "input_std_train_only": 0.4876292068721939,
+  "lambda_selection": "initial pilot values retained from project config; not tuned on test labels",
+  "training_uses_gt": false,
+  "test_gt_used_only_after_checkpoint_selection": true
+}

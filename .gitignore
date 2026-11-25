@@ -1,0 +1,6 @@
+dataset_unfixed/
+dataset_fixed/
+dataset_unfixed_bidir/
+*.md
+.vscode/
+*.ipynb
