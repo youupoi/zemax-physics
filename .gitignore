@@ -5,6 +5,7 @@ dataset_unfixed_bidir/
 
 # 实验输出相关
 experiments/
+/wavefront*
 
 # 本地教程相关
 /REMOTE*
