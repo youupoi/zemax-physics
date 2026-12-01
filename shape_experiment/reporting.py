@@ -202,7 +202,6 @@ def evaluate_test_set(
         train_dir / "test_wavefront_examples_no_piston_removal.png",
         title="Wavefront Reconstruction Without Piston Removal",
         dpi=300,
-        remove_residual_mean_for_display=False,
     )
     save_loss_curves(history, train_dir / "loss_curves.png")
     print(json.dumps(summary, indent=2, ensure_ascii=False))

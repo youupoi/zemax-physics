@@ -13,7 +13,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from dataset import WavefrontOnlyDataset
-from experiment_common.metrics import direct_wavefront_metrics
+from experiment_common.losses import zero_mean_pupil
+from experiment_common.metrics import direct_wavefront_metrics, shape_metrics
 from models import WavefrontUNet
 from experiment_common.masks import pupil_mask_numpy
 from shape_visualization import save_shape_grid
@@ -52,7 +53,7 @@ def evaluate_test_set(
     title="Supervised Wavefront Reconstruction (Raw Piston Preserved)",
     best_validation_metric="val_total",
 ):
-    """在未去 piston 的预测与 GT 上直接计算四项测试指标。"""
+    """计算原始误差与分别去 piston 后的形状误差，并保存双口径测试图。"""
     output_dir = Path(output_dir)
     train_dir = output_dir / "training"
     best_path = Path(best_path)
@@ -69,6 +70,9 @@ def evaluate_test_set(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"当前测试设备：{device}", flush=True)
     pupil_mask = pupil_mask_numpy()
+    pupil_mask_tensor = (
+        torch.from_numpy(pupil_mask.astype(np.float32))[None, None].to(device)
+    )
     dataset = WavefrontOnlyDataset(test_groups, mean, std)
     loader = DataLoader(
         dataset, batch_size=1, shuffle=False, num_workers=WORKERS,
@@ -85,7 +89,8 @@ def evaluate_test_set(
     model.eval()
 
     test_rows = []
-    visualization_samples = []
+    shape_visualization_samples = []
+    raw_visualization_samples = []
     inference_seconds = 0.0
     cuda_events = []
     test_start = time.perf_counter()
@@ -106,16 +111,42 @@ def evaluate_test_set(
                 pred_tensor = model(norm)
                 inference_seconds += time.perf_counter() - start_time
 
-            pred = pred_tensor[0, 0].detach().cpu().numpy()
-            target = gt[0, 0].detach().cpu().numpy()
-            metrics = direct_wavefront_metrics(pred, target, pupil_mask)
-            row = {"group": names[0], **metrics}
-            test_rows.append(row)
-            visualization_samples.append({
+            pred_raw = pred_tensor[0, 0].detach().cpu().numpy()
+            target_raw = gt[0, 0].detach().cpu().numpy()
+            raw_metrics = direct_wavefront_metrics(pred_raw, target_raw, pupil_mask)
+
+            # 形状口径下，预测与 GT 分别减去各自的光瞳内均值。
+            pred_zero_tensor = zero_mean_pupil(pred_tensor, pupil_mask_tensor)
+            target_zero_tensor = zero_mean_pupil(gt, pupil_mask_tensor)
+            pred_zero = pred_zero_tensor[0, 0].detach().cpu().numpy()
+            target_zero = target_zero_tensor[0, 0].detach().cpu().numpy()
+            aligned_metrics = shape_metrics(pred_zero, target_zero, pupil_mask)
+
+            row = {
                 "group": names[0],
-                "pred": pred,
-                "gt": target,
-                "rms": metrics["rms_waves"],
+                "raw_rms_waves": raw_metrics["rms_waves"],
+                "raw_pv_error_waves": raw_metrics["pv_error_waves"],
+                "raw_mae_waves": raw_metrics["mae_waves"],
+                "raw_rms_ratio": raw_metrics["rms_ratio"],
+                "shape_rms_waves": aligned_metrics["rms_waves"],
+                "shape_pv_error_waves": aligned_metrics["pv_error_waves"],
+                "shape_mae_waves": aligned_metrics["mae_waves"],
+                "shape_rms_ratio": aligned_metrics["rms_ratio"],
+                "removed_mean_pred_waves": float(np.mean(pred_raw[pupil_mask])),
+                "removed_mean_gt_waves": float(np.mean(target_raw[pupil_mask])),
+            }
+            test_rows.append(row)
+            shape_visualization_samples.append({
+                "group": names[0],
+                "pred": pred_zero,
+                "gt": target_zero,
+                "rms": aligned_metrics["rms_waves"],
+            })
+            raw_visualization_samples.append({
+                "group": names[0],
+                "pred": pred_raw,
+                "gt": target_raw,
+                "rms": raw_metrics["rms_waves"],
             })
 
     if device.type == "cuda":
@@ -139,12 +170,24 @@ def evaluate_test_set(
         "best_validation_value": float(best_val),
         "device": str(device),
         "piston_removal": False,
+        "shape_alignment": (
+            "for shape metrics and shape visualization, prediction and GT are "
+            "independently zeroed to the pupil-mask mean"
+        ),
         "training_gt_used": True,
         "metric_definitions": {
-            "rms_waves": "RMS(prediction - GT) over pupil pixels, with no mean removal",
-            "pv_error_waves": "max(prediction - GT) - min(prediction - GT) over pupil pixels",
-            "rms_ratio": "raw residual RMS divided by raw GT RMS over pupil pixels",
-            "mae_waves": "mean absolute raw residual over pupil pixels",
+            "raw": {
+                "rms_waves": "RMS(raw prediction - raw GT) over pupil pixels, with no mean removal",
+                "pv_error_waves": "PV of raw prediction - raw GT over pupil pixels",
+                "rms_ratio": "raw residual RMS divided by raw GT RMS over pupil pixels",
+                "mae_waves": "mean absolute raw residual over pupil pixels",
+            },
+            "shape_aligned": {
+                "rms_waves": "RMS of prediction and GT after independently removing each pupil mean",
+                "pv_error_waves": "PV of the residual after independently removing each pupil mean",
+                "rms_ratio": "shape-aligned residual RMS divided by zero-mean GT RMS",
+                "mae_waves": "mean absolute residual after independently removing each pupil mean",
+            },
         },
         "total_test_time_seconds": float(total_test_time),
         "average_inference_time_per_image_seconds": float(
@@ -161,26 +204,49 @@ def evaluate_test_set(
         summary["best_val_total"] = float(best_val)
     elif best_validation_metric == "val_l1":
         summary["best_val_l1"] = float(best_val)
-    for key in ("rms_waves", "pv_error_waves", "rms_ratio", "mae_waves"):
-        summary[key] = _summary_stats([row[key] for row in test_rows])
+    metric_names = ("rms_waves", "pv_error_waves", "rms_ratio", "mae_waves")
+    raw_summary = {
+        key: _summary_stats([row[f"raw_{key}"] for row in test_rows])
+        for key in metric_names
+    }
+    shape_summary = {
+        key: _summary_stats([row[f"shape_{key}"] for row in test_rows])
+        for key in metric_names
+    }
+    summary["raw_wavefront_metrics_no_piston_removal"] = raw_summary
+    summary["shape_aligned_metrics_zero_mean"] = shape_summary
+    # 保留既有顶层字段的原始误差语义，兼容读取旧版 S1/B1 汇总文件的脚本。
+    summary.update(raw_summary)
     summary_path = train_dir / "test_summary.json"
     summary_path.write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    visualization_samples.sort(key=lambda item: item["rms"])
-    selected = [
-        visualization_samples[0],
-        visualization_samples[len(visualization_samples) // 2],
-        visualization_samples[-1],
+    shape_visualization_samples.sort(key=lambda item: item["rms"])
+    selected_shape = [
+        shape_visualization_samples[0],
+        shape_visualization_samples[len(shape_visualization_samples) // 2],
+        shape_visualization_samples[-1],
     ]
     save_shape_grid(
-        selected,
+        selected_shape,
+        pupil_mask,
+        train_dir / "test_shape_examples.png",
+        title="Piston-Aligned Wavefront Shape Comparison",
+        dpi=300,
+    )
+    raw_visualization_samples.sort(key=lambda item: item["rms"])
+    selected_raw = [
+        raw_visualization_samples[0],
+        raw_visualization_samples[len(raw_visualization_samples) // 2],
+        raw_visualization_samples[-1],
+    ]
+    save_shape_grid(
+        selected_raw,
         pupil_mask,
         train_dir / "test_wavefront_examples_no_piston_removal.png",
         title=title,
         dpi=300,
-        remove_residual_mean_for_display=False,
     )
     save_loss_curves(history, train_dir / "loss_curves.png")
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
