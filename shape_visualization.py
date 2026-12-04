@@ -163,7 +163,6 @@ def save_shape_grid(
         )
         cbar_shared = fig.colorbar(
             im_gt, cax=fig.add_subplot(grid[row, 3]),
-            ticks=[-shared_limit, 0.0, shared_limit],
         )
         cbar_shared.set_label("Waves (λ)", fontsize=10, rotation=90, labelpad=10)
         cbar_shared.ax.tick_params(labelsize=8)
@@ -193,7 +192,6 @@ def save_shape_grid(
         )
         cbar_sym = fig.colorbar(
             im_sym, cax=fig.add_subplot(grid[row, 5]),
-            ticks=[-single_limit, 0.0, single_limit],
         )
         cbar_sym.set_label("Waves (λ)", fontsize=10, rotation=90, labelpad=10)
         cbar_sym.ax.tick_params(labelsize=8)
