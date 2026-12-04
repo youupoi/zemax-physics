@@ -13,4 +13,4 @@ experiments/
 
 # 环境相关
 .vscode/
-*.ipynb
+__pycache__/
