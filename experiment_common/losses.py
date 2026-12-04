@@ -8,6 +8,10 @@ def masked_l1(a, b, mask):
     expanded = mask.expand_as(a)
     return (torch.abs(a - b) * expanded).sum() / expanded.sum().clamp_min(1.0)
 
+def masked_mse(a, b, mask):
+    """只在掩膜有效区域计算平均平方误差。"""
+    expanded = mask.expand_as(a)
+    return (torch.square(a - b) * expanded).sum() / expanded.sum().clamp_min(1.0)
 
 def _channel_mae(sim, raw, mask):
     """分别计算每个样本、每个通道的掩膜内 MAE。"""
@@ -16,6 +20,22 @@ def _channel_mae(sim, raw, mask):
     denominator = expanded.sum(dim=(-2, -1)).clamp_min(1.0)
     return numerator / denominator
 
+def _channel_mse(sim, raw, mask):
+    """分别计算每个样本、每个通道的掩膜内 MSE。"""
+    expanded = mask.expand_as(sim)
+    numerator = (torch.square(sim - raw) * expanded).sum(dim=(-2, -1))
+    denominator = expanded.sum(dim=(-2, -1)).clamp_min(1.0)
+    return numerator / denominator
+
+def physics_mae_loss(phase, dirs, pos, raw, mask, propagator):
+    """传播预测波前后，计算各强度通道的光瞳内 L1 均值。"""
+    sim = propagator(phase, dirs, pos)
+    return _channel_mae(sim, raw, mask).mean()
+
+def physics_mse_loss(phase, dirs, pos, raw, mask, propagator):
+    """传播预测波前后，计算各强度通道的光瞳内 MSE 均值。"""
+    sim = propagator(phase, dirs, pos)
+    return _channel_mse(sim, raw, mask).mean()
 
 def physics_phy_loss(phase, dirs, pos, raw, mask, propagator):
     """传播预测波前后，计算各强度通道的光瞳内 L1 均值。"""
@@ -29,17 +49,6 @@ def masked_tv(phase, mask):
     dy = phase[:, :, 1:, :] - phase[:, :, :-1, :]
     mx = (mask[:, :, :, 1:] * mask[:, :, :, :-1]).expand_as(dx)
     my = (mask[:, :, 1:, :] * mask[:, :, :-1, :]).expand_as(dy)
-    tv_x = (torch.abs(dx) * mx).sum() / mx.sum().clamp_min(1.0)
-    tv_y = (torch.abs(dy) * my).sum() / my.sum().clamp_min(1.0)
-    return tv_x + tv_y
-
-
-def legacy_masked_tv(phase, mask):
-    """保留 U1 原有的 TV 批次缩放，确保旧实验续训目标不改变。"""
-    dx = phase[:, :, :, 1:] - phase[:, :, :, :-1]
-    dy = phase[:, :, 1:, :] - phase[:, :, :-1, :]
-    mx = mask[:, :, :, 1:] * mask[:, :, :, :-1]
-    my = mask[:, :, 1:, :] * mask[:, :, :-1, :]
     tv_x = (torch.abs(dx) * mx).sum() / mx.sum().clamp_min(1.0)
     tv_y = (torch.abs(dy) * my).sum() / my.sum().clamp_min(1.0)
     return tv_x + tv_y
