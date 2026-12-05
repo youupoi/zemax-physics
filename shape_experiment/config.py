@@ -6,7 +6,7 @@ from config import DATA_ROOT, D, MODEL_FEATURES, N, RANDOM_SEED, TRAIN_RATIO, VA
 
 DEFAULT_OUTPUT = Path("experiments/U1_unsupervised_shape_mse_20261205")
 # 以下参数控制当前 pilot 实验，不属于可复用的光学系统基础参数。
-CONFIG_EPOCHS = 100
+CONFIG_EPOCHS = 200
 EARLY_STOP_PATIENCE = 15
 EARLY_STOP_MIN_DELTA = 1e-6
 LEARNING_RATE = 1e-4
