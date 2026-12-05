@@ -27,6 +27,7 @@ def evaluate_test_set(
     history,
     best_val,
     best_epoch,
+    physics_loss_label="MSE",
 ):
     """加载验证集选出的最佳权重，比较去 piston 后的测试波前形状并保存结果。"""
     if not best_path.is_file():
@@ -203,18 +204,30 @@ def evaluate_test_set(
         title="Wavefront Reconstruction Without Piston Removal",
         dpi=300,
     )
-    save_loss_curves(history, train_dir / "loss_curves.png")
+    save_loss_curves(
+        history, train_dir / "loss_curves.png", physics_loss_label=physics_loss_label
+    )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     print(f"训练结果已保存至：{train_dir.resolve()}", flush=True)
     return summary
 
 
-def save_loss_curves(history, output_path):
-    """保存训练集与验证集的物理损失、TV 损失曲线。"""
+def save_loss_curves(history, output_path, physics_loss_label="MSE"):
+    """保存训练集与验证集的物理损失和 TV 曲线。"""
     epochs_seen = [row["epoch"] for row in history]
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    axes[0].plot(epochs_seen, [row["train_phy"] for row in history], label="Training Physics Loss")
-    axes[0].plot(epochs_seen, [row["val_phy"] for row in history], label="Validation Physics Loss")
+    train_phy_key = "train_physics_mse" if "train_physics_mse" in history[0] else "train_phy"
+    val_phy_key = "val_physics_mse" if "val_physics_mse" in history[0] else "val_phy"
+    if train_phy_key == "train_phy":
+        physics_loss_label = "MAE (legacy)"
+    axes[0].plot(
+        epochs_seen, [row[train_phy_key] for row in history],
+        label=f"Training Physics {physics_loss_label}",
+    )
+    axes[0].plot(
+        epochs_seen, [row[val_phy_key] for row in history],
+        label=f"Validation Physics {physics_loss_label}",
+    )
     axes[0].set_yscale("log")
     axes[0].legend()
     axes[0].set_xlabel("Epoch")

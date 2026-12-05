@@ -97,7 +97,7 @@ def _ensure_forward_audit(output_dir, source_output_dir, groups):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="训练并评估 L1 + 物理一致性 + TV 的有监督波前 U-Net。"
+        description="训练并评估波前 MSE + 物理强度 MSE + TV 的有监督波前 U-Net。"
     )
     parser.add_argument(
         "--phase", choices=("forward", "train", "test", "all"), default="all",

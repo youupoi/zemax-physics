@@ -14,15 +14,13 @@ from config import MODEL_FEATURES
 
 
 DEFAULT_OUTPUT = Path(
-    "experiments/S1_supervised_wavefront_l1_phy_tv_20261113"
+    "experiments/S1_supervised_wavefront_mse_phy_tv_20261205"
 )
-DEFAULT_SOURCE_OUTPUT = Path(
-    "experiments/U1_unsupervised_shape_pilot_float64_boundary_20261106"
-)
+DEFAULT_SOURCE_OUTPUT = Path("experiments/U1_unsupervised_shape_mse_20261205")
 
 # 损失权重按本轮实验计划固定；不是自动调参结果。
-LAMBDA_L1 = 1.0
-LAMBDA_PHY = 0.3
+LAMBDA_WAVE_MSE = 1.0
+LAMBDA_PHY_MSE = 0.3
 LAMBDA_TV = 0.05
 
 EPOCHS = CONFIG_EPOCHS

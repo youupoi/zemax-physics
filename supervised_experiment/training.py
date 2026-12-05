@@ -28,8 +28,8 @@ from .config import (
     CHECKPOINT_INTERVAL_STEPS,
     EPOCHS,
     FEATURES,
-    LAMBDA_L1,
-    LAMBDA_PHY,
+    LAMBDA_WAVE_MSE,
+    LAMBDA_PHY_MSE,
     LAMBDA_TV,
     LR,
     MIN_DELTA,
@@ -41,14 +41,14 @@ from .reporting import evaluate_test_set
 
 
 LOG_FIELDS = (
-    "epoch", "train_total", "train_l1", "train_phy", "train_tv",
-    "val_total", "val_l1", "val_phy", "val_tv", "epoch_seconds",
+    "epoch", "train_total", "train_wavefront_mse", "train_physics_mse", "train_tv",
+    "val_total", "val_wavefront_mse", "val_physics_mse", "val_tv", "epoch_seconds",
 )
 
 
 def _evaluate_losses(model, loader, propagator, mask, device):
     model.eval()
-    sums = {"total": 0.0, "l1": 0.0, "phy": 0.0, "tv": 0.0}
+    sums = {"total": 0.0, "wavefront_mse": 0.0, "physics_mse": 0.0, "tv": 0.0}
     count = 0
     with torch.no_grad():
         for norm, raw, pos, dirs, _names, gt in loader:
@@ -58,13 +58,13 @@ def _evaluate_losses(model, loader, propagator, mask, device):
             dirs = dirs.to(device, non_blocking=device.type == "cuda")
             gt = gt.to(device, non_blocking=device.type == "cuda")
             pred = model(norm)  # 训练、验证、测试均使用原始网络输出，不去 piston。
-            total, loss_l1, loss_phy, loss_tv = supervised_losses(
+            total, loss_wave_mse, loss_phy_mse, loss_tv = supervised_losses(
                 pred, gt, dirs, pos, raw, mask, propagator
             )
             batch_size = norm.shape[0]
             for key, value in zip(
-                ("total", "l1", "phy", "tv"),
-                (total, loss_l1, loss_phy, loss_tv),
+                ("total", "wavefront_mse", "physics_mse", "tv"),
+                (total, loss_wave_mse, loss_phy_mse, loss_tv),
             ):
                 sums[key] += float(value.item()) * batch_size
             count += batch_size
@@ -81,7 +81,7 @@ def train_supervised(
     checkpoint_interval=CHECKPOINT_INTERVAL_STEPS,
     allow_resume=True,
 ):
-    """执行未去 piston 的 L1 + 物理 + TV 有监督训练。"""
+    """执行未去 piston 的波前 MSE + 物理 MSE + TV 有监督训练。"""
     output_dir = Path(output_dir)
     source_output_dir = Path(source_output_dir)
     source_audit = source_output_dir / "forward_audit" / "forward_summary.json"
@@ -137,9 +137,12 @@ def train_supervised(
     log_path = train_dir / "training_log.csv"
     run_settings = {
         "experiment": "S1_supervised_wavefront_reconstruction",
-        "objective": "raw wavefront L1 + physics consistency + total variation",
-        "lambda_l1": LAMBDA_L1,
-        "lambda_phy": LAMBDA_PHY,
+        "objective": "raw wavefront MSE + intensity MSE + total variation",
+        "loss_mode": "wavefront_mse_physics_mse_tv_v1",
+        "wavefront_loss": "pupil-masked raw-wavefront MSE",
+        "physics_loss": "pupil-masked intensity MSE",
+        "lambda_wavefront_mse": LAMBDA_WAVE_MSE,
+        "lambda_physics_mse": LAMBDA_PHY_MSE,
         "lambda_tv": LAMBDA_TV,
         "epochs_requested": n_epochs,
         "early_stop_patience": PATIENCE,
@@ -162,7 +165,7 @@ def train_supervised(
         "split_fingerprint": split_fingerprint,
         "forward_audit_source": str(source_audit if source_audit.is_file() else audit_path),
         "training_uses_gt": True,
-        "training_gt_use": "pupil-masked raw-wavefront L1 term",
+        "training_gt_use": "pupil-masked raw-wavefront MSE term",
         "piston_removal_in_training": False,
         "piston_removal_in_validation": False,
         "piston_removal_in_testing": False,
@@ -181,18 +184,22 @@ def train_supervised(
     start_epoch = 1
     next_batch_idx = 0
     epoch_order = None
-    epoch_sums = {key: 0.0 for key in ("total", "l1", "phy", "tv")}
+    epoch_sums = {
+        key: 0.0 for key in ("total", "wavefront_mse", "physics_mse", "tv")
+    }
     epoch_n_seen = 0
     epoch_elapsed_before_resume = 0.0
 
     if checkpoint_path.is_file() and allow_resume:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        if "optimizer_state_dict" in checkpoint:
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         old_settings = checkpoint.get("run_config", {})
+        if old_settings.get("loss_mode") != run_settings["loss_mode"]:
+            raise ValueError(
+                "该检查点不是当前 MSE 目标的 S1 实验，不能续训；"
+                "请使用新的输出目录从头训练。"
+            )
         immutable_keys = (
-            "lambda_l1", "lambda_phy", "lambda_tv", "batch_size",
+            "lambda_wavefront_mse", "lambda_physics_mse", "lambda_tv", "batch_size",
             "learning_rate", "model_features", "input_channels", "dataset_format",
             "data_root", "input_mean_train_only", "input_std_train_only",
         )
@@ -201,6 +208,9 @@ def train_supervised(
                 raise ValueError(
                     f"无法续训：参数 {key} 从 {old_settings[key]} 变为 {run_settings[key]}。"
                 )
+        model.load_state_dict(checkpoint["model_state_dict"])
+        if "optimizer_state_dict" in checkpoint:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if old_settings.get("split_source") and old_settings.get("split_source") != run_settings["split_source"]:
             raise ValueError("检查点对应的 U1 划分来源已改变，不能在不同数据划分上续训。")
         if old_settings.get("split_fingerprint") and old_settings["split_fingerprint"] != split_fingerprint:
@@ -287,7 +297,7 @@ def train_supervised(
 
                 optimizer.zero_grad(set_to_none=True)
                 pred = model(norm)  # 保留网络原始输出及其 piston。
-                total, loss_l1, loss_phy, loss_tv = supervised_losses(
+                total, loss_wave_mse, loss_phy_mse, loss_tv = supervised_losses(
                     pred, gt, dirs, pos, raw, mask, propagator
                 )
                 if not torch.isfinite(total):
@@ -299,8 +309,8 @@ def train_supervised(
 
                 batch_size = norm.shape[0]
                 for key, value in zip(
-                    ("total", "l1", "phy", "tv"),
-                    (total, loss_l1, loss_phy, loss_tv),
+                    ("total", "wavefront_mse", "physics_mse", "tv"),
+                    (total, loss_wave_mse, loss_phy_mse, loss_tv),
                 ):
                     epoch_sums[key] += float(value.detach().item()) * batch_size
                 epoch_n_seen += batch_size
@@ -321,12 +331,12 @@ def train_supervised(
             record = {
                 "epoch": epoch,
                 "train_total": train_means["total"],
-                "train_l1": train_means["l1"],
-                "train_phy": train_means["phy"],
+                "train_wavefront_mse": train_means["wavefront_mse"],
+                "train_physics_mse": train_means["physics_mse"],
                 "train_tv": train_means["tv"],
                 "val_total": val_means["total"],
-                "val_l1": val_means["l1"],
-                "val_phy": val_means["phy"],
+                "val_wavefront_mse": val_means["wavefront_mse"],
+                "val_physics_mse": val_means["physics_mse"],
                 "val_tv": val_means["tv"],
                 "epoch_seconds": elapsed,
             }
@@ -340,8 +350,8 @@ def train_supervised(
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "val_total": best_val,
-                    "val_l1": val_means["l1"],
-                    "val_phy": val_means["phy"],
+                    "val_wavefront_mse": val_means["wavefront_mse"],
+                    "val_physics_mse": val_means["physics_mse"],
                     "val_tv": val_means["tv"],
                     "run_config": run_settings,
                 }, best_path)
@@ -350,11 +360,11 @@ def train_supervised(
 
             _write_training_log(log_path, history, fields=LOG_FIELDS)
             print(
-                f"第 {epoch}/{n_epochs} 轮 | train L1/phy/TV/total="
-                f"{train_means['l1']:.6g}/{train_means['phy']:.6g}/"
+                f"第 {epoch}/{n_epochs} 轮 | train wave-MSE/physics-MSE/TV/total="
+                f"{train_means['wavefront_mse']:.6g}/{train_means['physics_mse']:.6g}/"
                 f"{train_means['tv']:.6g}/{train_means['total']:.6g} | "
-                f"val L1/phy/TV/total={val_means['l1']:.6g}/"
-                f"{val_means['phy']:.6g}/{val_means['tv']:.6g}/"
+                f"val wave-MSE/physics-MSE/TV/total={val_means['wavefront_mse']:.6g}/"
+                f"{val_means['physics_mse']:.6g}/{val_means['tv']:.6g}/"
                 f"{val_means['total']:.6g} | 用时 {elapsed:.1f} 秒",
                 flush=True,
             )

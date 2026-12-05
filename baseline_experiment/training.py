@@ -1,4 +1,4 @@
-"""L1-only baseline 的训练、验证、断点续训和测试流程。"""
+"""MSE-only baseline 的训练、验证、断点续训和测试流程。"""
 
 import hashlib
 import json
@@ -14,7 +14,7 @@ from experiment_common.data import (
     load_source_data_contract,
     save_split_manifest,
 )
-from experiment_common.losses import masked_l1
+from experiment_common.losses import masked_mse
 from experiment_common.masks import pupil_mask_numpy
 from experiment_common.state import (
     _atomic_torch_save,
@@ -31,14 +31,14 @@ from .config import (
     EPOCHS,
     EARLY_STOP_MIN_DELTA,
     EARLY_STOP_PATIENCE,
-    LAMBDA_L1,
+    LAMBDA_MSE,
     LEARNING_RATE,
     MODEL_FEATURES,
     NUM_WORKERS,
 )
 
 
-LOG_FIELDS = ("epoch", "train_l1", "val_l1", "epoch_seconds")
+LOG_FIELDS = ("epoch", "train_mse", "val_mse", "epoch_seconds")
 
 
 def _split_fingerprint(split):
@@ -50,8 +50,8 @@ def _split_fingerprint(split):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _evaluate_l1(model, loader, mask, device):
-    """按原始预测值计算验证集光瞳内 L1，不移除 piston。"""
+def _evaluate_mse(model, loader, mask, device):
+    """按原始预测值计算验证集光瞳内 MSE，不移除 piston。"""
     model.eval()
     total = 0.0
     count = 0
@@ -59,16 +59,16 @@ def _evaluate_l1(model, loader, mask, device):
         for norm, gt, _names in loader:
             norm = norm.to(device, non_blocking=device.type == "cuda")
             gt = gt.to(device, non_blocking=device.type == "cuda")
-            loss = masked_l1(model(norm), gt, mask)
+            loss = masked_mse(model(norm), gt, mask)
             batch_size = norm.shape[0]
             total += float(loss.item()) * batch_size
             count += batch_size
     if not count:
-        raise RuntimeError("验证集为空，无法计算验证 L1。")
+        raise RuntimeError("验证集为空，无法计算验证 MSE。")
     return total / count
 
 
-def train_l1_baseline(
+def train_mse_baseline(
     output_dir,
     source_output_dir,
     groups,
@@ -76,7 +76,7 @@ def train_l1_baseline(
     checkpoint_interval=CHECKPOINT_INTERVAL_STEPS,
     allow_resume=True,
 ):
-    """仅使用原始波前监督 L1 训练；物理损失和 TV 均不参与。"""
+    """仅使用原始波前监督 MSE 训练；物理损失和 TV 均不参与。"""
     output_dir = Path(output_dir)
     source_output_dir = Path(source_output_dir)
     split, mean, std, groups_map = load_source_data_contract(
@@ -88,7 +88,7 @@ def train_l1_baseline(
     val_groups = [groups_map[name] for name in split["validation"]]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"当前 L1-only baseline 训练设备：{device}", flush=True)
+    print(f"当前 MSE-only baseline 训练设备：{device}", flush=True)
     mask = torch.from_numpy(pupil_mask_numpy())[None, None].float().to(device)
     train_dataset = WavefrontOnlyDataset(train_groups, mean, std)
     input_channels = train_dataset.input_channels
@@ -111,9 +111,11 @@ def train_l1_baseline(
     checkpoint_path = train_dir / "last_checkpoint.pth"
     log_path = train_dir / "training_log.csv"
     run_settings = {
-        "experiment": "B1_supervised_wavefront_l1_only",
-        "objective": "pupil-masked raw-wavefront L1 only",
-        "lambda_l1": LAMBDA_L1,
+        "experiment": "B1_supervised_wavefront_mse_only",
+        "objective": "pupil-masked raw-wavefront MSE only",
+        "loss_mode": "wavefront_mse_only_v1",
+        "wavefront_loss": "pupil-masked raw-wavefront MSE",
+        "lambda_mse": LAMBDA_MSE,
         "lambda_phy": 0.0,
         "lambda_tv": 0.0,
         "epochs_requested": requested_epochs,
@@ -133,14 +135,14 @@ def train_l1_baseline(
         "split_source": str(source_output_dir),
         "split_fingerprint": fingerprint,
         "training_uses_gt": True,
-        "training_gt_use": "pupil-masked raw-wavefront L1 only",
-        "training_loss_definition": "mean absolute raw-wavefront residual over pupil pixels, in waves",
+        "training_gt_use": "pupil-masked raw-wavefront MSE only",
+        "training_loss_definition": "mean squared raw-wavefront residual over pupil pixels, in squared waves",
         "piston_removal_in_training": False,
         "piston_removal_in_validation": False,
         "piston_removal_in_testing": False,
         "physics_loss_used": False,
         "tv_loss_used": False,
-        "checkpoint_selection": "minimum validation raw-wavefront L1",
+        "checkpoint_selection": "minimum validation raw-wavefront MSE",
     }
 
     model = WavefrontUNet(
@@ -155,7 +157,7 @@ def train_l1_baseline(
     start_epoch = 1
     next_batch_idx = 0
     epoch_order = None
-    epoch_l1_sum = 0.0
+    epoch_mse_sum = 0.0
     epoch_n_seen = 0
     epoch_elapsed_before_resume = 0.0
 
@@ -163,12 +165,14 @@ def train_l1_baseline(
         checkpoint = torch.load(
             checkpoint_path, map_location="cpu", weights_only=False
         )
-        model.load_state_dict(checkpoint["model_state_dict"])
-        if "optimizer_state_dict" in checkpoint:
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         old_settings = checkpoint.get("run_config", {})
+        if old_settings.get("loss_mode") != run_settings["loss_mode"]:
+            raise ValueError(
+                "该检查点不是当前 MSE baseline，不能续训；"
+                "请使用新的输出目录从头训练。"
+            )
         immutable_keys = (
-            "lambda_l1", "lambda_phy", "lambda_tv", "batch_size",
+            "lambda_mse", "lambda_phy", "lambda_tv", "batch_size",
             "learning_rate", "model_features", "input_mean_train_only",
             "input_std_train_only", "split_fingerprint", "input_channels",
             "dataset_format", "data_root",
@@ -178,6 +182,9 @@ def train_l1_baseline(
                 raise ValueError(
                     f"无法续训：参数 {key} 从 {old_settings[key]} 变为 {run_settings[key]}。"
                 )
+        model.load_state_dict(checkpoint["model_state_dict"])
+        if "optimizer_state_dict" in checkpoint:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if old_settings.get("split_source") and old_settings["split_source"] != run_settings["split_source"]:
             raise ValueError("检查点的数据划分来源已改变，不能在不同数据契约上续训。")
         start_epoch = int(checkpoint["epoch"])
@@ -190,7 +197,7 @@ def train_l1_baseline(
         best_epoch = int(checkpoint.get("best_epoch", 0))
         stale = int(checkpoint.get("stale", 0))
         history = checkpoint.get("history", [])
-        epoch_l1_sum = float(checkpoint.get("epoch_l1_sum", 0.0))
+        epoch_mse_sum = float(checkpoint.get("epoch_mse_sum", 0.0))
         epoch_n_seen = int(checkpoint.get("epoch_n_seen", 0))
         epoch_elapsed_before_resume = float(
             checkpoint.get("epoch_elapsed_seconds", 0.0)
@@ -218,7 +225,7 @@ def train_l1_baseline(
             "next_batch_idx": int(batch_number),
             "epoch_order": None if order is None else order.cpu(),
             "global_step": int(global_step),
-            "epoch_l1_sum": float(epoch_l1_sum),
+            "epoch_mse_sum": float(epoch_mse_sum),
             "epoch_n_seen": int(epoch_n_seen),
             "epoch_elapsed_seconds": float(elapsed_before),
             "model_state_dict": model.state_dict(),
@@ -240,7 +247,7 @@ def train_l1_baseline(
             if epoch_order is None:
                 epoch_order = torch.randperm(len(train_dataset), device="cpu")
                 next_batch_idx = 0
-                epoch_l1_sum = 0.0
+                epoch_mse_sum = 0.0
                 epoch_n_seen = 0
                 epoch_elapsed_before_resume = 0.0
             elif len(epoch_order) != len(train_dataset):
@@ -262,16 +269,16 @@ def train_l1_baseline(
 
                 optimizer.zero_grad(set_to_none=True)
                 pred = model(norm)  # 直接使用原始网络输出，不移除 piston。
-                loss_l1 = masked_l1(pred, gt, mask)
-                if not torch.isfinite(loss_l1):
+                loss_mse = masked_mse(pred, gt, mask)
+                if not torch.isfinite(loss_mse):
                     raise FloatingPointError(
-                        f"第 {epoch} 轮、第 {batch_idx + 1} 批的 L1 损失不是有限值。"
+                        f"第 {epoch} 轮、第 {batch_idx + 1} 批的 MSE 损失不是有限值。"
                     )
-                loss_l1.backward()
+                loss_mse.backward()
                 optimizer.step()
 
                 batch_size = norm.shape[0]
-                epoch_l1_sum += float(loss_l1.detach().item()) * batch_size
+                epoch_mse_sum += float(loss_mse.detach().item()) * batch_size
                 epoch_n_seen += batch_size
                 global_step += 1
                 next_batch_idx = batch_idx + 1
@@ -284,24 +291,24 @@ def train_l1_baseline(
                         flush=True,
                     )
 
-            train_l1 = epoch_l1_sum / max(epoch_n_seen, 1)
-            val_l1 = _evaluate_l1(model, val_loader, mask, device)
+            train_mse = epoch_mse_sum / max(epoch_n_seen, 1)
+            val_mse = _evaluate_mse(model, val_loader, mask, device)
             elapsed = epoch_elapsed_before_resume + time.perf_counter() - epoch_start
             history.append({
                 "epoch": epoch,
-                "train_l1": train_l1,
-                "val_l1": val_l1,
+                "train_mse": train_mse,
+                "val_mse": val_mse,
                 "epoch_seconds": elapsed,
             })
 
-            if val_l1 < best_val - EARLY_STOP_MIN_DELTA:
-                best_val = val_l1
+            if val_mse < best_val - EARLY_STOP_MIN_DELTA:
+                best_val = val_mse
                 best_epoch = epoch
                 stale = 0
                 _atomic_torch_save({
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
-                    "val_l1": best_val,
+                    "val_mse": best_val,
                     "run_config": run_settings,
                 }, best_path)
             else:
@@ -309,15 +316,15 @@ def train_l1_baseline(
 
             _write_training_log(log_path, history, fields=LOG_FIELDS)
             print(
-                f"第 {epoch}/{requested_epochs} 轮 | train L1={train_l1:.6g} | "
-                f"val L1={val_l1:.6g} | 用时 {elapsed:.1f} 秒",
+                f"第 {epoch}/{requested_epochs} 轮 | train MSE={train_mse:.6g} | "
+                f"val MSE={val_mse:.6g} | 用时 {elapsed:.1f} 秒",
                 flush=True,
             )
 
             epoch += 1
             epoch_order = None
             next_batch_idx = 0
-            epoch_l1_sum = 0.0
+            epoch_mse_sum = 0.0
             epoch_n_seen = 0
             epoch_elapsed_before_resume = 0.0
             save_latest(epoch, 0, None, 0.0)
@@ -339,7 +346,7 @@ def train_l1_baseline(
                 epoch += 1
                 epoch_order = None
                 next_batch_idx = 0
-                epoch_l1_sum = 0.0
+                epoch_mse_sum = 0.0
                 epoch_n_seen = 0
                 save_latest(epoch, 0, None, 0.0)
             else:
@@ -385,7 +392,7 @@ def _evaluate_saved_model(
     if best_epoch is None:
         best_epoch = int(checkpoint.get("epoch", 0))
     if best_val is None:
-        best_val = float(checkpoint.get("val_l1", float("nan")))
+        best_val = float(checkpoint.get("val_mse", checkpoint.get("val_l1", float("nan"))))
     return evaluate_test_set(
         output_dir=output_dir,
         best_path=best_path,
@@ -396,12 +403,25 @@ def _evaluate_saved_model(
         history=history,
         best_val=float(best_val),
         best_epoch=int(best_epoch),
-        experiment_name="B1_supervised_wavefront_l1_only",
-        title="L1-Only Wavefront Baseline (Raw Piston Preserved)",
-        best_validation_metric="val_l1",
+        experiment_name=run_config.get(
+            "experiment", "B1_supervised_wavefront_l1_only"
+        ),
+        title=(
+            "MSE-Only Wavefront Baseline (Raw Piston Preserved)"
+            if run_config.get("loss_mode") == "wavefront_mse_only_v1"
+            else "L1-Only Wavefront Baseline (Raw Piston Preserved)"
+        ),
+        best_validation_metric=(
+            "val_mse" if run_config.get("loss_mode") == "wavefront_mse_only_v1"
+            else "val_l1"
+        ),
     )
 
 
 def evaluate_saved_model(output_dir, groups):
     """只评估 B1 已训练出的最佳模型。"""
     return _evaluate_saved_model(output_dir, groups)
+
+
+# 保留旧 Python 导入名，避免外部脚本因函数重命名而失效；实际训练目标为 MSE。
+train_l1_baseline = train_mse_baseline

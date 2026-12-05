@@ -1,4 +1,4 @@
-"""L1-only 有监督波前基线实验主控入口。"""
+"""波前监督 MSE 基线实验入口（文件名为历史名称）。"""
 
 import argparse
 import os
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from baseline_experiment.config import DEFAULT_OUTPUT, DEFAULT_SOURCE_OUTPUT
-from baseline_experiment.training import evaluate_saved_model, train_l1_baseline
+from baseline_experiment.training import evaluate_saved_model, train_mse_baseline
 from config import DATA_ROOT, RANDOM_SEED
 from dataset import discover_groups
 from experiment_common.data import (
@@ -21,7 +21,7 @@ from experiment_common.data import (
 
 def main():
     parser = argparse.ArgumentParser(
-        description="训练并评估仅使用波前 L1 损失的 U-Net baseline。"
+        description="训练并评估仅使用波前 MSE 损失的 U-Net baseline。"
     )
     parser.add_argument(
         "--phase", choices=("train", "test", "all"), default="all",
@@ -64,7 +64,9 @@ def main():
         raise RuntimeError(f"在 {args.data_root} 下没有找到有效的数据组。")
     ensure_output_dataset_compatible(
         args.output_dir, groups,
-        expected_experiment="B1_supervised_wavefront_l1_only",
+        expected_experiment=(
+            None if args.phase == "test" else "B1_supervised_wavefront_mse_only"
+        ),
     )
     source_split = args.source_output_dir / "split_manifest.json"
     if source_split.is_file():
@@ -73,14 +75,14 @@ def main():
     try:
         ensure_training_output_state(
             args.output_dir, args.phase, args.resume, args.fresh,
-            "B1 L1-only 基线实验",
+            "B1 MSE-only 基线实验",
         )
     except (FileNotFoundError, FileExistsError) as exc:
         parser.error(str(exc))
 
     if args.phase in ("train", "all"):
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        train_l1_baseline(
+        train_mse_baseline(
             output_dir=args.output_dir,
             source_output_dir=args.source_output_dir,
             groups=groups,

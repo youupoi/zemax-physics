@@ -1,4 +1,4 @@
-"""L1-only baseline 配置；网络与优化器设置沿用 S1。"""
+"""MSE-only baseline 配置；网络与优化器设置沿用 S1。"""
 
 from pathlib import Path
 
@@ -14,9 +14,7 @@ from supervised_experiment.config import (
 )
 
 
-DEFAULT_OUTPUT = Path("experiments/B1_supervised_wavefront_l1_only_20261115")
-DEFAULT_SOURCE_OUTPUT = Path(
-    "experiments/S1_supervised_wavefront_l1_phy_tv_20261113"
-)
+DEFAULT_OUTPUT = Path("experiments/B1_supervised_wavefront_mse_only_20261205")
+DEFAULT_SOURCE_OUTPUT = Path("experiments/S1_supervised_wavefront_mse_phy_tv_20261205")
 
-LAMBDA_L1 = 1.0
+LAMBDA_MSE = 1.0

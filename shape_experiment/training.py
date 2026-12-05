@@ -19,7 +19,7 @@ from .data import (
 )
 from dataset import group_format
 from experiment_common.data import load_split_manifest
-from .losses import masked_tv, physics_phy_loss, zero_mean_pupil
+from .losses import masked_tv, physics_mse_loss, zero_mean_pupil
 from .reporting import evaluate_test_set
 from .state import (
     _atomic_torch_save, _capture_rng_state, _load_training_history,
@@ -38,7 +38,7 @@ def evaluate_unsupervised(model, loader, propagator, mask, device):
             norm, raw = norm.to(device), raw.to(device)
             pos, dirs = pos.to(device), dirs.to(device)
             pred = zero_mean_pupil(model(norm), mask)
-            phy = physics_phy_loss(pred, dirs, pos, raw, mask, propagator)
+            phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
             batch = norm.shape[0]
             sum_phy += phy.item() * batch
             sum_tv += masked_tv(pred, mask).item() * batch
@@ -94,6 +94,7 @@ def evaluate_saved_model(output_dir, groups):
         in_channels=int(run_settings.get("input_channels", 4)),
         init_features=int(run_settings.get("model_features", MODEL_FEATURES))
     ).to(device)
+    old_loss_mode = run_settings.get("loss_mode")
     return evaluate_test_set(
         model=model,
         best_path=best_path,
@@ -106,6 +107,7 @@ def evaluate_saved_model(output_dir, groups):
         history=history,
         best_val=float(best_record["val_total"]),
         best_epoch=int(best_record["epoch"]),
+        physics_loss_label=("MSE" if old_loss_mode == "physics_mse_tv_v1" else "MAE (legacy)"),
     )
 
 
@@ -172,9 +174,12 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
 
     run_settings = {
         "experiment": "U1_unsupervised_wavefront_shape",
-        "objective": "unsupervised wavefront-shape reconstruction; piston removed by pupil-mean gauge",
-        "lambda_l1": 0.0,
+        "objective": "unsupervised wavefront-shape reconstruction with intensity MSE and TV; piston removed by pupil-mean gauge",
+        "loss_mode": "physics_mse_tv_v1",
+        "physics_loss": "pupil-masked intensity MSE",
+        "lambda_wavefront_mse": 0.0,
         "lambda_phy": LAMBDA_PHY,
+        "lambda_physics_mse": LAMBDA_PHY,
         "lambda_tv": LAMBDA_TV,
         "epochs_requested": n_epochs,
         "batch_size": BATCH_SIZE,
@@ -217,21 +222,27 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         # 先在 CPU 载入，避免把 RNG ByteTensor 也映射到 CUDA 后无法恢复。
         # load_state_dict 会将模型与优化器状态放到各自参数所在的设备。
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        if "optimizer_state_dict" in checkpoint:
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         old_settings = checkpoint.get("run_config", {})
+        if old_settings.get("loss_mode") != run_settings["loss_mode"]:
+            raise ValueError(
+                "该检查点不是当前 physics-MSE 实验格式，不能续训；"
+                "请使用新的输出目录从头训练。"
+            )
         if old_settings.get("knife_boundary_mode") != run_settings["knife_boundary_mode"]:
             raise ValueError(
                 "该检查点使用了不同的刀口边界精度设置，无法继续训练；请指定新的输出目录从头开始。"
             )
         for key in ("batch_size", "learning_rate", "model_features", "input_channels",
-                    "dataset_format", "data_root", "lambda_phy", "lambda_tv",
+            "dataset_format", "data_root", "lambda_phy", "lambda_tv",
                     "input_mean_train_only", "input_std_train_only"):
             if key in old_settings and old_settings[key] != run_settings[key]:
                 raise ValueError(
                     f"无法继续训练：参数 {key} 已从 {old_settings[key]} 变为 {run_settings[key]}。"
                 )
+
+        model.load_state_dict(checkpoint["model_state_dict"])
+        if "optimizer_state_dict" in checkpoint:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
         if checkpoint.get("format_version") == 2:
             start_epoch = int(checkpoint["epoch"])
@@ -335,7 +346,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 optimizer.zero_grad(set_to_none=True)
                 # 每幅预测波前先投影到零光瞳均值规范，以固定不可观测的 piston 自由度。
                 pred = zero_mean_pupil(model(norm), mask)
-                phy = physics_phy_loss(pred, dirs, pos, raw, mask, propagator)
+                phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
                 tv = masked_tv(pred, mask)
                 # 训练不使用 GT；总损失为加权物理一致性项与总变差项之和。
                 loss = LAMBDA_PHY * phy + LAMBDA_TV * tv
@@ -371,8 +382,10 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             )
             elapsed = epoch_elapsed_before_resume + time.perf_counter() - epoch_start
             record = {
-                "epoch": epoch, "train_total": train_total, "train_phy": train_phy,
-                "train_tv": train_tv, "val_total": val_total, "val_phy": val_phy,
+                "epoch": epoch, "train_total": train_total,
+                "train_physics_mse": train_phy,
+                "train_tv": train_tv, "val_total": val_total,
+                "val_physics_mse": val_phy,
                 "val_tv": val_tv, "epoch_seconds": elapsed,
             }
             history.append(record)
@@ -386,7 +399,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "val_total": best_val,
-                    "val_phy": val_phy,
+                    "val_physics_mse": val_phy,
                     "val_tv": val_tv,
                     "run_config": run_settings,
                 }, best_path)
@@ -394,8 +407,8 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 stale += 1
 
             print(
-                f"第 {epoch}/{n_epochs} 轮 | 训练：物理损失={train_phy:.7g}，总变差={train_tv:.7g}，"
-                f"总损失={train_total:.7g} | 验证：物理损失={val_phy:.7g}，总变差={val_tv:.7g}，"
+                f"第 {epoch}/{n_epochs} 轮 | 训练：物理 MSE={train_phy:.7g}，总变差={train_tv:.7g}，"
+                f"总损失={train_total:.7g} | 验证：物理 MSE={val_phy:.7g}，总变差={val_tv:.7g}，"
                 f"总损失={val_total:.7g} | 用时 {elapsed:.1f} 秒",
                 flush=True,
             )

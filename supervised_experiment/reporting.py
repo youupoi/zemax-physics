@@ -202,6 +202,8 @@ def evaluate_test_set(
     if best_validation_metric == "val_total":
         # 保留既有 S1 汇总字段，兼容已使用该 JSON 的分析脚本。
         summary["best_val_total"] = float(best_val)
+    elif best_validation_metric == "val_mse":
+        summary["best_val_mse"] = float(best_val)
     elif best_validation_metric == "val_l1":
         summary["best_val_l1"] = float(best_val)
     metric_names = ("rms_waves", "pv_error_waves", "rms_ratio", "mae_waves")
@@ -261,12 +263,17 @@ def save_loss_curves(history, output_path):
         return
     if "train_total" not in history[0]:
         fig, axis = plt.subplots(1, 1, figsize=(8, 5))
-        for key, label in (("train_l1", "Training L1"), ("val_l1", "Validation L1")):
+        metric = "mse" if "train_mse" in history[0] else "l1"
+        metric_label = "MSE" if metric == "mse" else "L1"
+        for key, label in (
+            (f"train_{metric}", f"Training {metric_label}"),
+            (f"val_{metric}", f"Validation {metric_label}"),
+        ):
             values = np.maximum(
                 np.asarray([row[key] for row in history], dtype=np.float64), 1e-12
             )
             axis.plot(epochs, values, label=label)
-        axis.set_title("L1-Only Wavefront Loss")
+        axis.set_title(f"{metric_label}-Only Wavefront Loss")
         axis.set_xlabel("Epoch")
         axis.set_yscale("log")
         axis.legend()
@@ -278,20 +285,29 @@ def save_loss_curves(history, output_path):
         plt.close(fig)
         return
 
-    panels = (
-        ("total", "Weighted Total Loss"),
-        ("l1", "Wavefront L1 Loss"),
-        ("phy", "Physics Loss"),
-        ("tv", "Total Variation Loss"),
-    )
+    if "train_wavefront_mse" in history[0]:
+        panels = (
+            ("total", "Weighted Total Loss", "train_total", "val_total"),
+            ("wavefront_mse", "Wavefront MSE Loss", "train_wavefront_mse", "val_wavefront_mse"),
+            ("physics_mse", "Physics Intensity MSE Loss", "train_physics_mse", "val_physics_mse"),
+            ("tv", "Total Variation Loss", "train_tv", "val_tv"),
+        )
+    else:
+        # 旧 S1 日志仍含 L1/physics-MAE 字段；test-only 时按旧名称展示。
+        panels = (
+            ("total", "Weighted Total Loss", "train_total", "val_total"),
+            ("l1", "Wavefront L1 Loss", "train_l1", "val_l1"),
+            ("phy", "Physics Loss (Legacy MAE)", "train_phy", "val_phy"),
+            ("tv", "Total Variation Loss", "train_tv", "val_tv"),
+        )
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    for axis, (key, title) in zip(axes.flat, panels):
+    for axis, (_key, title, train_key, val_key) in zip(axes.flat, panels):
         train_values = np.maximum(
-            np.asarray([row[f"train_{key}"] for row in history], dtype=np.float64),
+            np.asarray([row[train_key] for row in history], dtype=np.float64),
             1e-12,
         )
         val_values = np.maximum(
-            np.asarray([row[f"val_{key}"] for row in history], dtype=np.float64),
+            np.asarray([row[val_key] for row in history], dtype=np.float64),
             1e-12,
         )
         axis.plot(epochs, train_values, label="Training")

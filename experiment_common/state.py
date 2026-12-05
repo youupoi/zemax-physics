@@ -12,8 +12,8 @@ import torch
 
 
 _DEFAULT_LOG_FIELDS = (
-    "epoch", "train_total", "train_phy", "train_tv",
-    "val_total", "val_phy", "val_tv", "epoch_seconds",
+    "epoch", "train_total", "train_physics_mse", "train_tv",
+    "val_total", "val_physics_mse", "val_tv", "epoch_seconds",
 )
 
 

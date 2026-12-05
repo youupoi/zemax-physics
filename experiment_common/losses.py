@@ -1,4 +1,4 @@
-"""多个实验共用的光学物理损失、掩膜 L1、TV 与 piston 规范工具。"""
+"""多个实验共用的光学物理损失、掩膜误差、TV 与 piston 规范工具。"""
 
 import torch
 
@@ -28,17 +28,17 @@ def _channel_mse(sim, raw, mask):
     return numerator / denominator
 
 def physics_mae_loss(phase, dirs, pos, raw, mask, propagator):
-    """传播预测波前后，计算各强度通道的光瞳内 L1 均值。"""
+    """计算传播强度与观测强度之间的光瞳内 MAE。"""
     sim = propagator(phase, dirs, pos)
     return _channel_mae(sim, raw, mask).mean()
 
 def physics_mse_loss(phase, dirs, pos, raw, mask, propagator):
-    """传播预测波前后，计算各强度通道的光瞳内 MSE 均值。"""
+    """计算传播强度与观测强度之间的光瞳内 MSE。"""
     sim = propagator(phase, dirs, pos)
     return _channel_mse(sim, raw, mask).mean()
 
 def physics_phy_loss(phase, dirs, pos, raw, mask, propagator):
-    """传播预测波前后，计算各强度通道的光瞳内 L1 均值。"""
+    """保留旧版物理 MAE 调用语义；新训练代码应显式选择 MAE 或 MSE。"""
     sim = propagator(phase, dirs, pos)
     return _channel_mae(sim, raw, mask).mean()
 
