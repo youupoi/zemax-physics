@@ -27,8 +27,11 @@ from .state import (
 )
 
 
-def evaluate_unsupervised(model, loader, propagator, mask, device):
-    """在指定数据集上计算 physics 与 TV 损失，不读取波前 GT。"""
+def evaluate_unsupervised(
+    model, loader, propagator, mask, device, lambda_phy=LAMBDA_PHY,
+    lambda_tv=LAMBDA_TV,
+):
+    """计算物理损失和可选 TV 项，不读取波前 GT。"""
     model.eval()
     sum_phy = 0.0
     sum_tv = 0.0
@@ -41,11 +44,12 @@ def evaluate_unsupervised(model, loader, propagator, mask, device):
             phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
             batch = norm.shape[0]
             sum_phy += phy.item() * batch
-            sum_tv += masked_tv(pred, mask).item() * batch
+            if lambda_tv != 0:
+                sum_tv += masked_tv(pred, mask).item() * batch
             count += batch
     mean_phy = sum_phy / max(count, 1)
     mean_tv = sum_tv / max(count, 1)
-    return mean_phy, mean_tv, LAMBDA_PHY * mean_phy + LAMBDA_TV * mean_tv
+    return mean_phy, mean_tv, lambda_phy * mean_phy + lambda_tv * mean_tv
 
 
 def evaluate_saved_model(output_dir, groups):
@@ -107,13 +111,20 @@ def evaluate_saved_model(output_dir, groups):
         history=history,
         best_val=float(best_record["val_total"]),
         best_epoch=int(best_record["epoch"]),
-        physics_loss_label=("MSE" if old_loss_mode == "physics_mse_tv_v1" else "MAE (legacy)"),
+        physics_loss_label=(
+            "MSE"
+            if old_loss_mode in ("physics_mse_tv_v1", "physics_mse_only_v1")
+            else "MAE (legacy)"
+        ),
     )
 
 
 def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
-                       allow_resume=True, split_source=None):
-    """执行无监督训练；训练目标由阴影图物理一致性和波前平滑项组成。"""
+                       allow_resume=True, split_source=None, lambda_tv=LAMBDA_TV):
+    """执行无监督训练；可将 TV 权重设为零进行物理损失消融。"""
+    lambda_tv = float(lambda_tv)
+    if lambda_tv < 0:
+        raise ValueError("lambda_tv 不能小于零。")
     # 训练前要求物理前向审计通过，避免在生成模型与物理模型不一致时优化网络。
     forward_summary = json.loads(
         (output_dir / "forward_audit" / "forward_summary.json").read_text(encoding="utf-8")
@@ -172,15 +183,27 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     checkpoint_path = train_dir / "last_checkpoint.pth"
     log_path = train_dir / "training_log.csv"
 
+    is_physics_only = lambda_tv == 0.0
+    experiment_name = (
+        "U2_unsupervised_physics_only" if is_physics_only
+        else "U1_unsupervised_wavefront_shape"
+    )
+    loss_mode = "physics_mse_only_v1" if is_physics_only else "physics_mse_tv_v1"
     run_settings = {
-        "experiment": "U1_unsupervised_wavefront_shape",
-        "objective": "unsupervised wavefront-shape reconstruction with intensity MSE and TV; piston removed by pupil-mean gauge",
-        "loss_mode": "physics_mse_tv_v1",
+        "experiment": experiment_name,
+        "objective": (
+            "unsupervised wavefront-shape reconstruction with intensity MSE only; "
+            "piston removed by pupil-mean gauge"
+            if is_physics_only else
+            "unsupervised wavefront-shape reconstruction with intensity MSE and TV; "
+            "piston removed by pupil-mean gauge"
+        ),
+        "loss_mode": loss_mode,
         "physics_loss": "pupil-masked intensity MSE",
         "lambda_wavefront_mse": 0.0,
         "lambda_phy": LAMBDA_PHY,
         "lambda_physics_mse": LAMBDA_PHY,
-        "lambda_tv": LAMBDA_TV,
+        "lambda_tv": lambda_tv,
         "epochs_requested": n_epochs,
         "batch_size": BATCH_SIZE,
         "checkpoint_interval_steps": int(checkpoint_interval),
@@ -233,7 +256,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 "该检查点使用了不同的刀口边界精度设置，无法继续训练；请指定新的输出目录从头开始。"
             )
         for key in ("batch_size", "learning_rate", "model_features", "input_channels",
-            "dataset_format", "data_root", "lambda_phy", "lambda_tv",
+                    "dataset_format", "data_root", "lambda_phy", "lambda_tv",
                     "input_mean_train_only", "input_std_train_only"):
             if key in old_settings and old_settings[key] != run_settings[key]:
                 raise ValueError(
@@ -347,9 +370,9 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 # 每幅预测波前先投影到零光瞳均值规范，以固定不可观测的 piston 自由度。
                 pred = zero_mean_pupil(model(norm), mask)
                 phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
-                tv = masked_tv(pred, mask)
-                # 训练不使用 GT；总损失为加权物理一致性项与总变差项之和。
-                loss = LAMBDA_PHY * phy + LAMBDA_TV * tv
+                tv = masked_tv(pred, mask) if lambda_tv != 0 else phy.new_zeros(())
+                # 训练不使用 GT；lambda_tv=0 时目标严格退化为物理 MSE。
+                loss = LAMBDA_PHY * phy + lambda_tv * tv
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"第 {epoch} 轮、第 {batch_idx + 1} 个批次的训练损失不是有限值。")
                 loss.backward()
@@ -375,10 +398,11 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
 
             train_phy = epoch_phy_sum / max(epoch_n_seen, 1)
             train_tv = epoch_tv_sum / max(epoch_n_seen, 1)
-            train_total = LAMBDA_PHY * train_phy + LAMBDA_TV * train_tv
+            train_total = LAMBDA_PHY * train_phy + lambda_tv * train_tv
             # 用验证集的无监督目标选择检查点；此处同样不读取 GT。
             val_phy, val_tv, val_total = evaluate_unsupervised(
-                model, val_loader, propagator, mask, device
+                model, val_loader, propagator, mask, device,
+                lambda_phy=LAMBDA_PHY, lambda_tv=lambda_tv,
             )
             elapsed = epoch_elapsed_before_resume + time.perf_counter() - epoch_start
             record = {

@@ -104,7 +104,9 @@ def evaluate_test_set(
         writer.writeheader()
         writer.writerows(test_rows)
 
+    run_settings = checkpoint.get("run_config", {})
     summary = {
+        "experiment": run_settings.get("experiment", "U1_unsupervised_wavefront_shape"),
         "test_samples": len(test_rows), "best_epoch": best_epoch,
         "best_val_total": best_val, "device": str(device),
     }
@@ -231,9 +233,14 @@ def save_loss_curves(history, output_path, physics_loss_label="MSE"):
     axes[0].set_yscale("log")
     axes[0].legend()
     axes[0].set_xlabel("Epoch")
-    axes[1].plot(epochs_seen, [row["train_tv"] for row in history], label="Training TV Loss")
-    axes[1].plot(epochs_seen, [row["val_tv"] for row in history], label="Validation TV Loss")
-    axes[1].set_yscale("log")
+    train_tv = np.asarray([row["train_tv"] for row in history], dtype=np.float64)
+    val_tv = np.asarray([row["val_tv"] for row in history], dtype=np.float64)
+    axes[1].plot(epochs_seen, train_tv, label="Training TV Loss")
+    axes[1].plot(epochs_seen, val_tv, label="Validation TV Loss")
+    if np.any(train_tv > 0) or np.any(val_tv > 0):
+        axes[1].set_yscale("log")
+    else:
+        axes[1].set_title("TV Loss (disabled; lambda_tv=0)")
     axes[1].legend()
     axes[1].set_xlabel("Epoch")
     fig.tight_layout()
