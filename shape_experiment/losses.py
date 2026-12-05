@@ -2,7 +2,7 @@
 
 from experiment_common.losses import (
     _channel_mae,
-    legacy_masked_tv as masked_tv,
+    masked_tv,
     masked_l1,
     masked_mse,
     physics_mse_loss,
