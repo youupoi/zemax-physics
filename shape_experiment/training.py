@@ -138,6 +138,8 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         val_groups = [groups_by_name[name] for name in split["validation"]]
         test_groups = [groups_by_name[name] for name in split["test"]]
         split_source_record = str(split_source_path.resolve())
+    # 新方向筛选入口将每种方向配置写入独立子目录；确保目录先于划分清单创建。
+    output_dir.mkdir(parents=True, exist_ok=True)
     split_path = output_dir / "split_manifest.json"
     split_path.write_text(json.dumps({
         "seed": RANDOM_SEED,
