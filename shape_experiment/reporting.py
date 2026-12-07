@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from shape_visualization import save_shape_grid
-from .losses import masked_l1, zero_mean_pupil
+from experiment_common.losses import masked_l1, zero_mean_pupil
 from .metrics import _direct_wavefront_metrics, _shape_metrics
 
 
@@ -27,7 +27,6 @@ def evaluate_test_set(
     history,
     best_val,
     best_epoch,
-    physics_loss_label="MSE",
 ):
     """加载验证集选出的最佳权重，比较去 piston 后的测试波前形状并保存结果。"""
     if not best_path.is_file():
@@ -106,7 +105,7 @@ def evaluate_test_set(
 
     run_settings = checkpoint.get("run_config", {})
     summary = {
-        "experiment": run_settings.get("experiment", "U1_unsupervised_wavefront_shape"),
+        "experiment": run_settings.get("experiment", "U2_unsupervised_physics_only"),
         "test_samples": len(test_rows), "best_epoch": best_epoch,
         "best_val_total": best_val, "device": str(device),
     }
@@ -206,43 +205,37 @@ def evaluate_test_set(
         title="Wavefront Reconstruction Without Piston Removal",
         dpi=300,
     )
-    save_loss_curves(
-        history, train_dir / "loss_curves.png", physics_loss_label=physics_loss_label
-    )
+    save_loss_curves(history, train_dir / "loss_curves.png")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     print(f"训练结果已保存至：{train_dir.resolve()}", flush=True)
     return summary
 
 
-def save_loss_curves(history, output_path, physics_loss_label="MSE"):
-    """保存训练集与验证集的物理损失和 TV 曲线。"""
+def save_loss_curves(history, output_path):
+    """保存训练集与验证集的物理强度 MSE 曲线。"""
+    if not history:
+        return
     epochs_seen = [row["epoch"] for row in history]
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    train_phy_key = "train_physics_mse" if "train_physics_mse" in history[0] else "train_phy"
-    val_phy_key = "val_physics_mse" if "val_physics_mse" in history[0] else "val_phy"
-    if train_phy_key == "train_phy":
-        physics_loss_label = "MAE (legacy)"
-    axes[0].plot(
-        epochs_seen, [row[train_phy_key] for row in history],
-        label=f"Training Physics {physics_loss_label}",
-    )
-    axes[0].plot(
-        epochs_seen, [row[val_phy_key] for row in history],
-        label=f"Validation Physics {physics_loss_label}",
-    )
-    axes[0].set_yscale("log")
-    axes[0].legend()
-    axes[0].set_xlabel("Epoch")
-    train_tv = np.asarray([row["train_tv"] for row in history], dtype=np.float64)
-    val_tv = np.asarray([row["val_tv"] for row in history], dtype=np.float64)
-    axes[1].plot(epochs_seen, train_tv, label="Training TV Loss")
-    axes[1].plot(epochs_seen, val_tv, label="Validation TV Loss")
-    if np.any(train_tv > 0) or np.any(val_tv > 0):
-        axes[1].set_yscale("log")
+    if "train_physics_mse" in history[0]:
+        train_phy_key, val_phy_key = "train_physics_mse", "val_physics_mse"
+        loss_label = "MSE"
     else:
-        axes[1].set_title("TV Loss (disabled; lambda_tv=0)")
-    axes[1].legend()
-    axes[1].set_xlabel("Epoch")
+        train_phy_key, val_phy_key = "train_phy", "val_phy"
+        loss_label = "MAE (legacy)"
+    fig, axis = plt.subplots(1, 1, figsize=(8, 5))
+    axis.plot(
+        epochs_seen, [row[train_phy_key] for row in history],
+        label=f"Training Physics {loss_label}",
+    )
+    axis.plot(
+        epochs_seen, [row[val_phy_key] for row in history],
+        label=f"Validation Physics {loss_label}",
+    )
+    axis.set_title(f"Physics Intensity {loss_label}")
+    axis.set_yscale("log")
+    axis.legend()
+    axis.set_xlabel("Epoch")
+    axis.grid(True, alpha=0.25)
     fig.tight_layout()
     fig.savefig(output_path, dpi=160)
     plt.close(fig)

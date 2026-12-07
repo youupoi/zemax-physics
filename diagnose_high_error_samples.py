@@ -1,4 +1,4 @@
-"""用三个已训练模型定位共性高误差样本，并生成波前与物理前向诊断结果。"""
+"""比较 U 与 B 的测试误差，并生成波前和物理前向诊断结果。"""
 
 import argparse
 import csv
@@ -11,22 +11,20 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from baseline_experiment.config import DEFAULT_OUTPUT as DEFAULT_B1_DIR
+from baseline_experiment.config import DEFAULT_OUTPUT as DEFAULT_B_DIR
 from config import DATA_ROOT, MODEL_FEATURES, N
-from dataset import discover_groups, load_array
+from dataset import discover_groups, load_group_ground_truth, load_group_measurements
 from experiment_common.metrics import direct_wavefront_metrics, shape_metrics
 from experiment_common.masks import pupil_mask_numpy
 from models import WavefrontUNet
 from physics import DifferentiableFoucaultPropagator
-from shape_experiment.config import DEFAULT_OUTPUT as DEFAULT_U1_DIR
-from supervised_experiment.config import DEFAULT_OUTPUT as DEFAULT_S1_DIR
+from shape_experiment.config import DEFAULT_OUTPUT as DEFAULT_U_DIR
 
 
-DEFAULT_OUTPUT = Path("experiments/high_error_diagnostics_20261116")
+DEFAULT_OUTPUT = Path("experiments/high_error_diagnostics_U_B_20261207")
 MODEL_SPECS = (
-    ("U1", DEFAULT_U1_DIR),
-    ("S1", DEFAULT_S1_DIR),
-    ("B1", DEFAULT_B1_DIR),
+    ("U", DEFAULT_U_DIR),
+    ("B", DEFAULT_B_DIR),
 )
 
 
@@ -58,26 +56,27 @@ def _load_model(name, experiment_dir, device):
 
 
 def _load_sample(group, pupil_mask):
-    """读取一组数据并验证本诊断脚本依赖的数组格式。"""
-    raw = load_array(group, "inputs.npy")
-    gt = load_array(group, "gt.npy")
-    pos = load_array(group, "knife_pos.npy")
-    dirs = load_array(group, "dir_idx.npy").astype(np.int64)
+    """读取四方向或双方向八通道格式的数据组。"""
+    raw, pos, dirs = load_group_measurements(group)
+    gt = load_group_ground_truth(group)
     if raw.dtype != np.float64:
-        raise TypeError(f"{group / 'inputs.npy'} 必须保存为 float64。")
+        raise TypeError(f"{group.name} 的阴影图必须保存为 float64。")
     if pos.dtype != np.float64:
-        raise TypeError(f"{group / 'knife_pos.npy'} 必须保存为 float64。")
-    if raw.shape != (4, N, N):
-        raise ValueError(f"{group / 'inputs.npy'} 形状应为 (4,{N},{N})，当前为 {raw.shape}。")
+        raise TypeError(f"{group.name} 的刀口位置必须保存为 float64。")
+    if raw.ndim != 3 or raw.shape[1:] != (N, N):
+        raise ValueError(f"{group.name} 的阴影图空间形状应为 (C,{N},{N})，当前为 {raw.shape}。")
     if gt.shape != (N, N):
         raise ValueError(f"{group / 'gt.npy'} 形状应为 ({N},{N})，当前为 {gt.shape}。")
-    if pos.size != 4 or dirs.size != 4:
-        raise ValueError(f"{group.name} 必须有 4 个刀口位置和 4 个方向编号。")
+    if pos.size != raw.shape[0] or dirs.size != raw.shape[0]:
+        raise ValueError(f"{group.name} 的阴影图、刀口位置和方向数量不一致。")
     if np.any((dirs < 0) | (dirs > 3)):
         raise ValueError(f"{group.name} 的方向编号必须全部是 0、1、2 或 3。")
     if not pupil_mask.any():
         raise ValueError("光瞳掩膜为空。")
-    return raw, gt.astype(np.float32, copy=False), pos.reshape(4), dirs.reshape(4)
+    return (
+        raw, gt.astype(np.float32, copy=False),
+        pos.reshape(raw.shape[0]), dirs.reshape(raw.shape[0]),
+    )
 
 
 def _predict(entry, raw, device):
@@ -140,7 +139,7 @@ def _write_csv(path, rows, fieldnames=None):
 def _plot_diagnostic(
     output_path, group_name, raw, gt, pos, dirs, predictions, metrics, pupil_mask
 ):
-    """保存同一组样本在三个模型下的形状、残差和输入对照图。"""
+    """保存同一组样本在 U、B 两个模型下的形状、残差和输入对照图。"""
     gt_stats = _masked_stats(gt, pupil_mask)
     gt_zero = np.where(pupil_mask, gt - gt_stats["mean"], np.nan)
     centered = {}
@@ -171,7 +170,12 @@ def _plot_diagnostic(
     cmap_wave.set_bad("white")
     cmap_intensity = plt.get_cmap("gray").copy()
     cmap_intensity.set_bad("white")
-    figure, axes = plt.subplots(3, 8, figsize=(24, 10), constrained_layout=True)
+    channel_count = raw.shape[0]
+    figure, axes = plt.subplots(
+        2, 4 + channel_count,
+        figsize=(max(18, 3 * (4 + channel_count)), 7),
+        squeeze=False, constrained_layout=True,
+    )
     figure.suptitle(
         f"{group_name} | GT RMS={gt_stats['rms']:.4f} waves | "
         f"GT PV={gt_stats['pv']:.4f} waves | adjacent-difference RMS="
@@ -179,7 +183,7 @@ def _plot_diagnostic(
         f"Directions={dirs.tolist()} | Knife positions (mm)={np.round(pos, 8).tolist()}",
         fontsize=13,
     )
-    model_names = ("U1", "S1", "B1")
+    model_names = ("U", "B")
     for row_index, name in enumerate(model_names):
         pred = predictions[name]
         row_metrics = metrics[name]
@@ -212,7 +216,7 @@ def _plot_diagnostic(
             bbox={"facecolor": "black", "alpha": 0.75, "edgecolor": "none"},
         )
 
-        for channel in range(4):
+        for channel in range(channel_count):
             image = np.where(pupil_mask, raw[channel], np.nan)
             axes[row_index, channel + 4].imshow(
                 image, origin="lower", cmap=cmap_intensity,
@@ -236,12 +240,11 @@ def _plot_diagnostic(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="对 U1、S1、B1 的共同高误差测试组生成统一诊断报告。"
+        description="对 U、B 的共同高误差测试组生成统一诊断报告。"
     )
     parser.add_argument("--data-root", type=Path, default=Path(DATA_ROOT))
-    parser.add_argument("--u1-dir", type=Path, default=DEFAULT_U1_DIR)
-    parser.add_argument("--s1-dir", type=Path, default=DEFAULT_S1_DIR)
-    parser.add_argument("--b1-dir", type=Path, default=DEFAULT_B1_DIR)
+    parser.add_argument("--u-dir", type=Path, default=DEFAULT_U_DIR)
+    parser.add_argument("--b-dir", type=Path, default=DEFAULT_B_DIR)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--top-k", type=int, default=50)
     parser.add_argument("--min-models", type=int, default=2)
@@ -272,16 +275,14 @@ def main():
             flush=True,
         )
     group_map = {group.name: group for group in groups}
-    specs = (
-        ("U1", args.u1_dir), ("S1", args.s1_dir), ("B1", args.b1_dir)
-    )
-    reference_split_path = args.u1_dir / "split_manifest.json"
+    specs = (("U", args.u_dir), ("B", args.b_dir))
+    reference_split_path = args.u_dir / "split_manifest.json"
     if not reference_split_path.is_file():
-        raise FileNotFoundError(f"缺少 U1 划分文件：{reference_split_path}")
+        raise FileNotFoundError(f"缺少 U 划分文件：{reference_split_path}")
     reference_split = json.loads(reference_split_path.read_text(encoding="utf-8"))
     test_names = list(reference_split.get("test", []))
     if not test_names:
-        raise RuntimeError("U1 测试划分为空。")
+        raise RuntimeError("U 测试划分为空。")
     missing_groups = [name for name in test_names if name not in group_map]
     if missing_groups:
         raise FileNotFoundError(
@@ -293,12 +294,12 @@ def main():
             raise FileNotFoundError(f"缺少 {name} 划分文件：{path}")
         split = json.loads(path.read_text(encoding="utf-8"))
         if set(split.get("test", [])) != set(test_names):
-            raise ValueError(f"{name} 与 U1 的测试组名单不同，停止跨实验比较。")
+            raise ValueError(f"{name} 与 U 的测试组名单不同，停止跨实验比较。")
 
     entries = [_load_model(name, directory, device) for name, directory in specs]
     pupil_mask = pupil_mask_numpy().astype(bool)
     records = []
-    print("正在对三个最佳模型使用相同测试组计算统一的形状/原始指标。", flush=True)
+    print("正在对 U、B 两个最佳模型使用相同测试组计算形状和原始指标。", flush=True)
     for index, group_name in enumerate(test_names, start=1):
         group = group_map[group_name]
         raw, gt, _pos, _dirs = _load_sample(group, pupil_mask)
@@ -313,7 +314,7 @@ def main():
                 gt, pupil_mask
             ),
         }
-        for channel in range(4):
+        for channel in range(raw.shape[0]):
             channel_values = raw[channel, pupil_mask]
             record[f"input_ch{channel}_mean"] = float(np.mean(channel_values))
             record[f"input_ch{channel}_std"] = float(np.std(channel_values))
@@ -471,7 +472,7 @@ def main():
         "selected_diagnostic_groups": [row["group"] for row in selected_for_plots],
         "plot_groups": [group.name for group in plot_groups],
         "interpretation": (
-            "Ranks use pupil-mean-zeroed shape RMS for all three models; raw direct metrics "
+            "Ranks use pupil-mean-zeroed shape RMS for both models; raw direct metrics "
             "are also included to show piston error."
         ),
     }

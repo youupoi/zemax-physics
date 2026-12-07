@@ -1,4 +1,4 @@
-"""监督实验的原始波前测试指标、可视化和训练曲线保存。"""
+"""U 与 B 实验共用的测试指标、波前可视化和训练曲线保存。"""
 
 import csv
 import json
@@ -18,7 +18,7 @@ from experiment_common.metrics import direct_wavefront_metrics, shape_metrics
 from models import WavefrontUNet
 from experiment_common.masks import pupil_mask_numpy
 from shape_visualization import save_shape_grid
-from .config import FEATURES, WORKERS
+from config import MODEL_FEATURES
 
 
 def _summary_stats(values):
@@ -39,7 +39,7 @@ def _summary_stats(values):
     }
 
 
-def evaluate_test_set(
+def evaluate_wavefront_test_set(
     output_dir,
     best_path,
     groups,
@@ -49,11 +49,12 @@ def evaluate_test_set(
     history,
     best_val,
     best_epoch,
-    experiment_name="S1_supervised_wavefront_reconstruction",
-    title="Supervised Wavefront Reconstruction (Raw Piston Preserved)",
-    best_validation_metric="val_total",
+    experiment_name="B1_supervised_wavefront_mse_only",
+    title="Wavefront MSE Baseline (Raw Piston Preserved)",
+    best_validation_metric="val_mse",
+    workers=0,
 ):
-    """计算原始误差与分别去 piston 后的形状误差，并保存双口径测试图。"""
+    """计算原始误差与形状对齐误差，并保存双口径测试图。"""
     output_dir = Path(output_dir)
     train_dir = output_dir / "training"
     best_path = Path(best_path)
@@ -75,7 +76,7 @@ def evaluate_test_set(
     )
     dataset = WavefrontOnlyDataset(test_groups, mean, std)
     loader = DataLoader(
-        dataset, batch_size=1, shuffle=False, num_workers=WORKERS,
+        dataset, batch_size=1, shuffle=False, num_workers=workers,
         pin_memory=device.type == "cuda",
     )
 
@@ -83,7 +84,7 @@ def evaluate_test_set(
     model_settings = checkpoint.get("run_config", {})
     model = WavefrontUNet(
         in_channels=int(model_settings.get("input_channels", 4)),
-        init_features=int(model_settings.get("model_features", FEATURES))
+        init_features=int(model_settings.get("model_features", MODEL_FEATURES))
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
@@ -200,12 +201,9 @@ def evaluate_test_set(
         "test_group_ids": [row["group"] for row in test_rows],
     }
     if best_validation_metric == "val_total":
-        # 保留既有 S1 汇总字段，兼容已使用该 JSON 的分析脚本。
         summary["best_val_total"] = float(best_val)
     elif best_validation_metric == "val_mse":
         summary["best_val_mse"] = float(best_val)
-    elif best_validation_metric == "val_l1":
-        summary["best_val_l1"] = float(best_val)
     metric_names = ("rms_waves", "pv_error_waves", "rms_ratio", "mae_waves")
     raw_summary = {
         key: _summary_stats([row[f"raw_{key}"] for row in test_rows])
@@ -217,7 +215,6 @@ def evaluate_test_set(
     }
     summary["raw_wavefront_metrics_no_piston_removal"] = raw_summary
     summary["shape_aligned_metrics_zero_mean"] = shape_summary
-    # 保留既有顶层字段的原始误差语义，兼容读取旧版 S1/B1 汇总文件的脚本。
     summary.update(raw_summary)
     summary_path = train_dir / "test_summary.json"
     summary_path.write_text(
@@ -257,66 +254,21 @@ def evaluate_test_set(
 
 
 def save_loss_curves(history, output_path):
-    """绘制当前实验实际记录的训练和验证损失项。"""
+    """绘制 B 的训练集和验证集波前 MSE。"""
     epochs = [row["epoch"] for row in history]
     if not epochs:
         return
-    if "train_total" not in history[0]:
-        fig, axis = plt.subplots(1, 1, figsize=(8, 5))
-        metric = "mse" if "train_mse" in history[0] else "l1"
-        metric_label = "MSE" if metric == "mse" else "L1"
-        for key, label in (
-            (f"train_{metric}", f"Training {metric_label}"),
-            (f"val_{metric}", f"Validation {metric_label}"),
-        ):
-            values = np.maximum(
-                np.asarray([row[key] for row in history], dtype=np.float64), 1e-12
-            )
-            axis.plot(epochs, values, label=label)
-        axis.set_title(f"{metric_label}-Only Wavefront Loss")
-        axis.set_xlabel("Epoch")
-        axis.set_yscale("log")
-        axis.legend()
-        axis.grid(True, alpha=0.25)
-        fig.tight_layout()
-        output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(output, dpi=180)
-        plt.close(fig)
-        return
-
-    if "train_wavefront_mse" in history[0]:
-        panels = (
-            ("total", "Weighted Total Loss", "train_total", "val_total"),
-            ("wavefront_mse", "Wavefront MSE Loss", "train_wavefront_mse", "val_wavefront_mse"),
-            ("physics_mse", "Physics Intensity MSE Loss", "train_physics_mse", "val_physics_mse"),
-            ("tv", "Total Variation Loss", "train_tv", "val_tv"),
+    fig, axis = plt.subplots(1, 1, figsize=(8, 5))
+    for key, label in (("train_mse", "Training MSE"), ("val_mse", "Validation MSE")):
+        values = np.maximum(
+            np.asarray([row[key] for row in history], dtype=np.float64), 1e-12
         )
-    else:
-        # 旧 S1 日志仍含 L1/physics-MAE 字段；test-only 时按旧名称展示。
-        panels = (
-            ("total", "Weighted Total Loss", "train_total", "val_total"),
-            ("l1", "Wavefront L1 Loss", "train_l1", "val_l1"),
-            ("phy", "Physics Loss (Legacy MAE)", "train_phy", "val_phy"),
-            ("tv", "Total Variation Loss", "train_tv", "val_tv"),
-        )
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    for axis, (_key, title, train_key, val_key) in zip(axes.flat, panels):
-        train_values = np.maximum(
-            np.asarray([row[train_key] for row in history], dtype=np.float64),
-            1e-12,
-        )
-        val_values = np.maximum(
-            np.asarray([row[val_key] for row in history], dtype=np.float64),
-            1e-12,
-        )
-        axis.plot(epochs, train_values, label="Training")
-        axis.plot(epochs, val_values, label="Validation")
-        axis.set_title(title)
-        axis.set_xlabel("Epoch")
-        axis.set_yscale("log")
-        axis.legend()
-        axis.grid(True, alpha=0.25)
+        axis.plot(epochs, values, label=label)
+    axis.set_title("Wavefront MSE Loss")
+    axis.set_xlabel("Epoch")
+    axis.set_yscale("log")
+    axis.legend()
+    axis.grid(True, alpha=0.25)
     fig.tight_layout()
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)

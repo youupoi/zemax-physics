@@ -8,33 +8,29 @@ import torch
 from torch.utils.data import DataLoader
 
 from config import RANDOM_SEED
+from dataset import (
+    FoucaultGroupDataset, group_format, load_index_batch, training_input_stats,
+)
+from experiment_common.data import load_split_manifest
+from experiment_common.losses import physics_mse_loss, zero_mean_pupil
+from experiment_common.splits import make_split
+from experiment_common.state import (
+    _atomic_torch_save, _capture_rng_state, _load_training_history,
+    _restore_rng_state, _write_training_log,
+)
 from models import WavefrontUNet
 from physics import DifferentiableFoucaultPropagator
 from .config import (
     BATCH_SIZE, CONFIG_EPOCHS, EARLY_STOP_MIN_DELTA, EARLY_STOP_PATIENCE,
-    LAMBDA_PHY, LAMBDA_TV, LEARNING_RATE, MODEL_FEATURES, NUM_WORKERS,
+    LAMBDA_PHY, LEARNING_RATE, MODEL_FEATURES, NUM_WORKERS,
 )
-from .data import (
-    ShadowDataset, _load_index_batch, make_split, training_input_stats,
-)
-from dataset import group_format
-from experiment_common.data import load_split_manifest
-from .losses import masked_tv, physics_mse_loss, zero_mean_pupil
 from .reporting import evaluate_test_set
-from .state import (
-    _atomic_torch_save, _capture_rng_state, _load_training_history,
-    _restore_rng_state, _write_training_log,
-)
 
 
-def evaluate_unsupervised(
-    model, loader, propagator, mask, device, lambda_phy=LAMBDA_PHY,
-    lambda_tv=LAMBDA_TV,
-):
-    """计算物理损失和可选 TV 项，不读取波前 GT。"""
+def evaluate_unsupervised(model, loader, propagator, mask, device):
+    """计算物理强度 MSE，不读取波前 GT。"""
     model.eval()
     sum_phy = 0.0
-    sum_tv = 0.0
     count = 0
     with torch.no_grad():
         for norm, raw, pos, dirs, _names in loader:
@@ -44,12 +40,8 @@ def evaluate_unsupervised(
             phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
             batch = norm.shape[0]
             sum_phy += phy.item() * batch
-            if lambda_tv != 0:
-                sum_tv += masked_tv(pred, mask).item() * batch
             count += batch
-    mean_phy = sum_phy / max(count, 1)
-    mean_tv = sum_tv / max(count, 1)
-    return mean_phy, mean_tv, lambda_phy * mean_phy + lambda_tv * mean_tv
+    return sum_phy / max(count, 1)
 
 
 def evaluate_saved_model(output_dir, groups):
@@ -84,7 +76,7 @@ def evaluate_saved_model(output_dir, groups):
     print(f"当前测试设备：{device}", flush=True)
     propagator = DifferentiableFoucaultPropagator().to(device).eval()
     mask = propagator.mask[None, None].float().to(device)
-    test_dataset = ShadowDataset(
+    test_dataset = FoucaultGroupDataset(
         test_groups,
         float(run_settings["input_mean_train_only"]),
         float(run_settings["input_std_train_only"]),
@@ -98,7 +90,6 @@ def evaluate_saved_model(output_dir, groups):
         in_channels=int(run_settings.get("input_channels", 4)),
         init_features=int(run_settings.get("model_features", MODEL_FEATURES))
     ).to(device)
-    old_loss_mode = run_settings.get("loss_mode")
     return evaluate_test_set(
         model=model,
         best_path=best_path,
@@ -111,20 +102,12 @@ def evaluate_saved_model(output_dir, groups):
         history=history,
         best_val=float(best_record["val_total"]),
         best_epoch=int(best_record["epoch"]),
-        physics_loss_label=(
-            "MSE"
-            if old_loss_mode in ("physics_mse_tv_v1", "physics_mse_only_v1")
-            else "MAE (legacy)"
-        ),
     )
 
 
 def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
-                       allow_resume=True, split_source=None, lambda_tv=LAMBDA_TV):
-    """执行无监督训练；可将 TV 权重设为零进行物理损失消融。"""
-    lambda_tv = float(lambda_tv)
-    if lambda_tv < 0:
-        raise ValueError("lambda_tv 不能小于零。")
+                       allow_resume=True, split_source=None):
+    """仅使用物理强度 MSE 执行无监督波前形状训练。"""
     # 训练前要求物理前向审计通过，避免在生成模型与物理模型不一致时优化网络。
     forward_summary = json.loads(
         (output_dir / "forward_audit" / "forward_summary.json").read_text(encoding="utf-8")
@@ -159,15 +142,15 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     mask = propagator.mask[None, None].float().to(device)
     # 输入归一化统计量仅由训练组计算，避免验证集和测试集信息泄漏。
     mean, std = training_input_stats(train_groups, propagator.mask)
-    train_dataset = ShadowDataset(train_groups, mean, std)
+    train_dataset = FoucaultGroupDataset(train_groups, mean, std)
     input_channels = train_dataset.input_channels
     pin_memory = device.type == "cuda"
     val_loader = DataLoader(
-        ShadowDataset(val_groups, mean, std), batch_size=BATCH_SIZE,
+        FoucaultGroupDataset(val_groups, mean, std), batch_size=BATCH_SIZE,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        ShadowDataset(test_groups, mean, std, include_gt=True), batch_size=1,
+        FoucaultGroupDataset(test_groups, mean, std, include_gt=True), batch_size=1,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
 
@@ -183,27 +166,15 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     checkpoint_path = train_dir / "last_checkpoint.pth"
     log_path = train_dir / "training_log.csv"
 
-    is_physics_only = lambda_tv == 0.0
-    experiment_name = (
-        "U2_unsupervised_physics_only" if is_physics_only
-        else "U1_unsupervised_wavefront_shape"
-    )
-    loss_mode = "physics_mse_only_v1" if is_physics_only else "physics_mse_tv_v1"
+    experiment_name = "U2_unsupervised_physics_only"
     run_settings = {
         "experiment": experiment_name,
-        "objective": (
-            "unsupervised wavefront-shape reconstruction with intensity MSE only; "
-            "piston removed by pupil-mean gauge"
-            if is_physics_only else
-            "unsupervised wavefront-shape reconstruction with intensity MSE and TV; "
-            "piston removed by pupil-mean gauge"
-        ),
-        "loss_mode": loss_mode,
+        "objective": "unsupervised wavefront-shape reconstruction with intensity MSE only; piston removed by pupil-mean gauge",
+        "loss_mode": "physics_mse_only_v1",
         "physics_loss": "pupil-masked intensity MSE",
         "lambda_wavefront_mse": 0.0,
         "lambda_phy": LAMBDA_PHY,
         "lambda_physics_mse": LAMBDA_PHY,
-        "lambda_tv": lambda_tv,
         "epochs_requested": n_epochs,
         "batch_size": BATCH_SIZE,
         "checkpoint_interval_steps": int(checkpoint_interval),
@@ -236,7 +207,6 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     next_batch_idx = 0
     epoch_order = None
     epoch_phy_sum = 0.0
-    epoch_tv_sum = 0.0
     epoch_n_seen = 0
     epoch_elapsed_before_resume = 0.0
 
@@ -248,7 +218,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         old_settings = checkpoint.get("run_config", {})
         if old_settings.get("loss_mode") != run_settings["loss_mode"]:
             raise ValueError(
-                "该检查点不是当前 physics-MSE 实验格式，不能续训；"
+                "该检查点不是当前 U 物理 MSE-only 实验，不能续训；"
                 "请使用新的输出目录从头训练。"
             )
         if old_settings.get("knife_boundary_mode") != run_settings["knife_boundary_mode"]:
@@ -256,7 +226,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 "该检查点使用了不同的刀口边界精度设置，无法继续训练；请指定新的输出目录从头开始。"
             )
         for key in ("batch_size", "learning_rate", "model_features", "input_channels",
-                    "dataset_format", "data_root", "lambda_phy", "lambda_tv",
+                    "dataset_format", "data_root", "lambda_phy",
                     "input_mean_train_only", "input_std_train_only"):
             if key in old_settings and old_settings[key] != run_settings[key]:
                 raise ValueError(
@@ -279,7 +249,6 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             stale = int(checkpoint.get("stale", 0))
             history = checkpoint.get("history", [])
             epoch_phy_sum = float(checkpoint.get("epoch_phy_sum", 0.0))
-            epoch_tv_sum = float(checkpoint.get("epoch_tv_sum", 0.0))
             epoch_n_seen = int(checkpoint.get("epoch_n_seen", 0))
             epoch_elapsed_before_resume = float(checkpoint.get("epoch_elapsed_seconds", 0.0))
             _restore_rng_state(checkpoint.get("rng_state"))
@@ -310,7 +279,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         json.dumps(run_settings, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    def save_latest(epoch_number, batch_number, order, phy_sum, tv_sum, n_seen, elapsed_before):
+    def save_latest(epoch_number, batch_number, order, phy_sum, n_seen, elapsed_before):
         """保存可从当前批次继续的训练状态。"""
         _atomic_torch_save({
             "format_version": 2,
@@ -319,7 +288,6 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             "epoch_order": None if order is None else order.cpu(),
             "global_step": int(global_step),
             "epoch_phy_sum": float(phy_sum),
-            "epoch_tv_sum": float(tv_sum),
             "epoch_n_seen": int(n_seen),
             "epoch_elapsed_seconds": float(elapsed_before),
             "model_state_dict": model.state_dict(),
@@ -341,7 +309,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             if epoch_order is None:
                 epoch_order = torch.randperm(len(train_dataset), device="cpu")
                 next_batch_idx = 0
-                epoch_phy_sum = epoch_tv_sum = 0.0
+                epoch_phy_sum = 0.0
                 epoch_n_seen = 0
                 epoch_elapsed_before_resume = 0.0
             elif len(epoch_order) != len(train_dataset):
@@ -349,14 +317,14 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
 
             # epoch 开始处保存模型和优化器状态；若随后中断，可从有效状态恢复。
             save_latest(epoch, next_batch_idx, epoch_order, epoch_phy_sum,
-                        epoch_tv_sum, epoch_n_seen, epoch_elapsed_before_resume)
+                        epoch_n_seen, epoch_elapsed_before_resume)
             epoch_start = time.perf_counter()
             model.train()
             for batch_idx in range(next_batch_idx, batches_per_epoch):
                 # 根据已保存的 epoch 顺序取批次，保证续训不会重新随机排列样本。
                 lo = batch_idx * BATCH_SIZE
                 hi = min(lo + BATCH_SIZE, len(train_dataset))
-                norm, raw, pos, dirs = _load_index_batch(train_dataset, epoch_order[lo:hi])
+                norm, raw, pos, dirs = load_index_batch(train_dataset, epoch_order[lo:hi])
                 if pin_memory:
                     norm, raw, pos, dirs = (
                         tensor.pin_memory() for tensor in (norm, raw, pos, dirs)
@@ -370,9 +338,8 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 # 每幅预测波前先投影到零光瞳均值规范，以固定不可观测的 piston 自由度。
                 pred = zero_mean_pupil(model(norm), mask)
                 phy = physics_mse_loss(pred, dirs, pos, raw, mask, propagator)
-                tv = masked_tv(pred, mask) if lambda_tv != 0 else phy.new_zeros(())
-                # 训练不使用 GT；lambda_tv=0 时目标严格退化为物理 MSE。
-                loss = LAMBDA_PHY * phy + lambda_tv * tv
+                # 训练不使用 GT；训练目标仅为物理强度 MSE。
+                loss = LAMBDA_PHY * phy
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"第 {epoch} 轮、第 {batch_idx + 1} 个批次的训练损失不是有限值。")
                 loss.backward()
@@ -380,7 +347,6 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
 
                 batch = norm.shape[0]
                 epoch_phy_sum += phy.detach().item() * batch
-                epoch_tv_sum += tv.detach().item() * batch
                 epoch_n_seen += batch
                 global_step += 1
                 next_batch_idx = batch_idx + 1
@@ -389,7 +355,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 if global_step % checkpoint_interval == 0:
                     elapsed = epoch_elapsed_before_resume + time.perf_counter() - epoch_start
                     save_latest(epoch, next_batch_idx, epoch_order, epoch_phy_sum,
-                                epoch_tv_sum, epoch_n_seen, elapsed)
+                                epoch_n_seen, elapsed)
                     print(
                         f"已保存检查点：第 {epoch} 轮，第 {next_batch_idx}/{batches_per_epoch} 个批次，"
                         f"全局步数 {global_step}。",
@@ -397,20 +363,16 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                     )
 
             train_phy = epoch_phy_sum / max(epoch_n_seen, 1)
-            train_tv = epoch_tv_sum / max(epoch_n_seen, 1)
-            train_total = LAMBDA_PHY * train_phy + lambda_tv * train_tv
+            train_total = LAMBDA_PHY * train_phy
             # 用验证集的无监督目标选择检查点；此处同样不读取 GT。
-            val_phy, val_tv, val_total = evaluate_unsupervised(
-                model, val_loader, propagator, mask, device,
-                lambda_phy=LAMBDA_PHY, lambda_tv=lambda_tv,
-            )
+            val_phy = evaluate_unsupervised(model, val_loader, propagator, mask, device)
+            val_total = LAMBDA_PHY * val_phy
             elapsed = epoch_elapsed_before_resume + time.perf_counter() - epoch_start
             record = {
                 "epoch": epoch, "train_total": train_total,
                 "train_physics_mse": train_phy,
-                "train_tv": train_tv, "val_total": val_total,
-                "val_physics_mse": val_phy,
-                "val_tv": val_tv, "epoch_seconds": elapsed,
+                "val_total": val_total,
+                "val_physics_mse": val_phy, "epoch_seconds": elapsed,
             }
             history.append(record)
 
@@ -424,27 +386,26 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                     "model_state_dict": model.state_dict(),
                     "val_total": best_val,
                     "val_physics_mse": val_phy,
-                    "val_tv": val_tv,
                     "run_config": run_settings,
                 }, best_path)
             else:
                 stale += 1
 
             print(
-                f"第 {epoch}/{n_epochs} 轮 | 训练：物理 MSE={train_phy:.7g}，总变差={train_tv:.7g}，"
-                f"总损失={train_total:.7g} | 验证：物理 MSE={val_phy:.7g}，总变差={val_tv:.7g}，"
+                f"第 {epoch}/{n_epochs} 轮 | 训练物理 MSE={train_phy:.7g}，"
+                f"验证物理 MSE={val_phy:.7g}，"
                 f"总损失={val_total:.7g} | 用时 {elapsed:.1f} 秒",
                 flush=True,
             )
 
             # 当前 epoch 完成后保存下一个 epoch 的起点，续训时不会重复该轮。
             next_epoch = epoch + 1
-            save_latest(next_epoch, 0, None, 0.0, 0.0, 0, 0.0)
+            save_latest(next_epoch, 0, None, 0.0, 0, 0.0)
             _write_training_log(log_path, history)
             epoch = next_epoch
             epoch_order = None
             next_batch_idx = 0
-            epoch_phy_sum = epoch_tv_sum = 0.0
+            epoch_phy_sum = 0.0
             epoch_n_seen = 0
             epoch_elapsed_before_resume = 0.0
             if stale >= EARLY_STOP_PATIENCE:

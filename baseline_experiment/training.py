@@ -24,7 +24,7 @@ from experiment_common.state import (
     _write_training_log,
 )
 from models import WavefrontUNet
-from supervised_experiment.reporting import evaluate_test_set
+from experiment_common.reporting import evaluate_wavefront_test_set
 from .config import (
     BATCH_SIZE,
     CHECKPOINT_INTERVAL_STEPS,
@@ -76,7 +76,7 @@ def train_mse_baseline(
     checkpoint_interval=CHECKPOINT_INTERVAL_STEPS,
     allow_resume=True,
 ):
-    """仅使用原始波前监督 MSE 训练；物理损失和 TV 均不参与。"""
+    """仅使用原始波前监督 MSE 训练。"""
     output_dir = Path(output_dir)
     source_output_dir = Path(source_output_dir)
     split, mean, std, groups_map = load_source_data_contract(
@@ -117,7 +117,6 @@ def train_mse_baseline(
         "wavefront_loss": "pupil-masked raw-wavefront MSE",
         "lambda_mse": LAMBDA_MSE,
         "lambda_phy": 0.0,
-        "lambda_tv": 0.0,
         "epochs_requested": requested_epochs,
         "early_stop_patience": EARLY_STOP_PATIENCE,
         "early_stop_min_delta": EARLY_STOP_MIN_DELTA,
@@ -141,7 +140,6 @@ def train_mse_baseline(
         "piston_removal_in_validation": False,
         "piston_removal_in_testing": False,
         "physics_loss_used": False,
-        "tv_loss_used": False,
         "checkpoint_selection": "minimum validation raw-wavefront MSE",
     }
 
@@ -172,7 +170,7 @@ def train_mse_baseline(
                 "请使用新的输出目录从头训练。"
             )
         immutable_keys = (
-            "lambda_mse", "lambda_phy", "lambda_tv", "batch_size",
+            "lambda_mse", "lambda_phy", "batch_size",
             "learning_rate", "model_features", "input_mean_train_only",
             "input_std_train_only", "split_fingerprint", "input_channels",
             "dataset_format", "data_root",
@@ -392,8 +390,8 @@ def _evaluate_saved_model(
     if best_epoch is None:
         best_epoch = int(checkpoint.get("epoch", 0))
     if best_val is None:
-        best_val = float(checkpoint.get("val_mse", checkpoint.get("val_l1", float("nan"))))
-    return evaluate_test_set(
+        best_val = float(checkpoint.get("val_mse", float("nan")))
+    return evaluate_wavefront_test_set(
         output_dir=output_dir,
         best_path=best_path,
         groups=groups,
@@ -404,24 +402,14 @@ def _evaluate_saved_model(
         best_val=float(best_val),
         best_epoch=int(best_epoch),
         experiment_name=run_config.get(
-            "experiment", "B1_supervised_wavefront_l1_only"
+            "experiment", "B1_supervised_wavefront_mse_only"
         ),
-        title=(
-            "MSE-Only Wavefront Baseline (Raw Piston Preserved)"
-            if run_config.get("loss_mode") == "wavefront_mse_only_v1"
-            else "L1-Only Wavefront Baseline (Raw Piston Preserved)"
-        ),
-        best_validation_metric=(
-            "val_mse" if run_config.get("loss_mode") == "wavefront_mse_only_v1"
-            else "val_l1"
-        ),
+        title="Wavefront MSE Baseline (Raw Piston Preserved)",
+        best_validation_metric="val_mse",
+        workers=NUM_WORKERS,
     )
 
 
 def evaluate_saved_model(output_dir, groups):
     """只评估 B1 已训练出的最佳模型。"""
     return _evaluate_saved_model(output_dir, groups)
-
-
-# 保留旧 Python 导入名，避免外部脚本因函数重命名而失效；实际训练目标为 MSE。
-train_l1_baseline = train_mse_baseline

@@ -21,7 +21,7 @@ from dataset import (
     load_group_measurements,
     validate_group_mask,
 )
-from .losses import masked_l1
+from experiment_common.losses import masked_l1
 from .metrics import _image_metrics
 
 

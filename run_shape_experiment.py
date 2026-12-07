@@ -1,8 +1,4 @@
-"""无监督波前形状实验的命令行主控入口。
-
-训练和无监督检查点选择优化物理强度 MSE，并可选加入波前总变差
-（--lambda-tv 0 时为 U2）；GT 不参与训练损失或检查点选择，最终在测试阶段计算波前指标。
-"""
+"""U 无监督物理 MSE 波前形状实验的命令行主控入口。"""
 
 import argparse
 import json
@@ -15,7 +11,7 @@ import numpy as np
 import torch
 
 from shape_experiment.audit import forward_audit
-from shape_experiment.config import DATA_ROOT, DEFAULT_OUTPUT, LAMBDA_TV, RANDOM_SEED
+from shape_experiment.config import DATA_ROOT, DEFAULT_OUTPUT, RANDOM_SEED
 from dataset import discover_groups, group_format, group_input_channels
 from experiment_common.data import (
     ensure_output_dataset_compatible,
@@ -26,7 +22,7 @@ from shape_experiment.training import evaluate_saved_model, train_unsupervised
 
 
 def _reuse_forward_audit(source_dir, output_dir, groups):
-    """复用同一数据集 U1 已通过的前向审计摘要，避免 U2 重跑全量审计。"""
+    """复用同一数据集已通过的前向审计摘要，避免 U 重跑全量审计。"""
     source_summary = Path(source_dir) / "forward_audit" / "forward_summary.json"
     if not source_summary.is_file():
         raise FileNotFoundError(f"找不到可复用的前向审计摘要：{source_summary}")
@@ -35,7 +31,7 @@ def _reuse_forward_audit(source_dir, output_dir, groups):
     expected_format = group_format(groups[0])
     expected_channels = group_input_channels(groups[0])
     if not summary.get("audit_pass", False):
-        raise ValueError("来源实验的前向审计未通过，不能复用于 U2。")
+        raise ValueError("来源实验的前向审计未通过，不能复用于 U。")
     if int(summary.get("samples", -1)) != len(groups):
         raise ValueError("来源前向审计的样本组数与当前数据集不一致。")
     saved_root = summary.get("data_root")
@@ -55,7 +51,7 @@ def _reuse_forward_audit(source_dir, output_dir, groups):
 def main():
     # 前向模型审计与训练可分别运行，便于先核验物理模型再启动训练。
     parser = argparse.ArgumentParser(
-        description="审计傅科物理前向模型，并训练、评估物理 MSE（可选 TV）的 U-Net。"
+        description="审计傅科物理前向模型，并训练、评估仅使用物理强度 MSE 的 U-Net。"
     )
     parser.add_argument(
         "--phase", choices=("forward", "train", "test", "all"), default="all",
@@ -75,10 +71,6 @@ def main():
         "--reuse-forward-audit-from", type=Path, default=None,
         help="复用同一数据集既有的前向审计摘要，避免重复全量审计",
     )
-    parser.add_argument(
-        "--lambda-tv", type=float, default=LAMBDA_TV,
-        help=f"TV 损失权重；设为 0 即运行 U2（纯物理 MSE），默认 {LAMBDA_TV}",
-    )
     parser.add_argument("--checkpoint-every-steps", type=int, default=25)
     parser.add_argument(
         "--expected-groups", type=int, default=None,
@@ -96,8 +88,6 @@ def main():
         parser.error("--reuse-split-from 仅适用于 train/all 阶段。")
     if args.reuse_forward_audit_from is not None and args.phase not in ("train", "all"):
         parser.error("--reuse-forward-audit-from 仅适用于 train/all 阶段。")
-    if args.lambda_tv < 0:
-        parser.error("--lambda-tv 不能小于零。")
 
     # 固定 Python、NumPy、PyTorch 的随机状态；CUDA 可用时也固定其随机种子。
     torch.manual_seed(RANDOM_SEED)
@@ -118,10 +108,7 @@ def main():
         )
     if not groups:
         raise RuntimeError(f"在 {args.data_root} 下没有找到有效的数据组。")
-    experiment_name = (
-        "U2_unsupervised_physics_only"
-        if args.lambda_tv == 0.0 else "U1_unsupervised_wavefront_shape"
-    )
+    experiment_name = "U2_unsupervised_physics_only"
     ensure_output_dataset_compatible(
         args.output_dir, groups,
         expected_experiment=None if args.phase == "test" else experiment_name,
@@ -156,7 +143,6 @@ def main():
             checkpoint_interval=args.checkpoint_every_steps,
             allow_resume=not args.fresh,
             split_source=args.reuse_split_from,
-            lambda_tv=args.lambda_tv,
         )
     if args.phase == "test":
         evaluate_saved_model(args.output_dir, groups)

@@ -1,4 +1,4 @@
-"""多个实验共用的原子 checkpoint、随机状态与 CSV 日志工具。"""
+"""U 与 B 实验共用的原子检查点、随机状态与 CSV 日志工具。"""
 
 import csv
 import os
@@ -12,8 +12,8 @@ import torch
 
 
 _DEFAULT_LOG_FIELDS = (
-    "epoch", "train_total", "train_physics_mse", "train_tv",
-    "val_total", "val_physics_mse", "val_tv", "epoch_seconds",
+    "epoch", "train_total", "train_physics_mse",
+    "val_total", "val_physics_mse", "epoch_seconds",
 )
 
 
@@ -67,7 +67,7 @@ def _restore_rng_state(state):
 
 
 def _write_training_log(path, history, fields=None):
-    """按调用实验指定的列安全重写训练 CSV；默认保留 U1 原字段。"""
+    """按调用实验指定的列安全重写训练 CSV。"""
     columns = tuple(fields) if fields is not None else _DEFAULT_LOG_FIELDS
     temp_path = Path(path).with_name(Path(path).name + ".tmp")
     with temp_path.open("w", newline="", encoding="utf-8") as stream:
@@ -78,7 +78,7 @@ def _write_training_log(path, history, fields=None):
 
 
 def _load_training_history(path):
-    """动态读取 CSV 中的数值列，兼容 U1 和带监督损失的 S1 日志。"""
+    """动态读取训练 CSV 中的数值列。"""
     if not Path(path).is_file():
         return []
     with Path(path).open("r", newline="", encoding="utf-8") as stream:

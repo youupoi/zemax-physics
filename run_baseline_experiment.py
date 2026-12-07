@@ -1,4 +1,4 @@
-"""波前监督 MSE 基线实验入口（文件名为历史名称）。"""
+"""B 波前监督 MSE 基线实验入口。"""
 
 import argparse
 import os
@@ -21,14 +21,17 @@ from experiment_common.data import (
 
 def main():
     parser = argparse.ArgumentParser(
-        description="训练并评估仅使用波前 MSE 损失的 U-Net baseline。"
+        description="训练并评估仅使用波前 MSE 损失的 B U-Net 基线。"
     )
     parser.add_argument(
         "--phase", choices=("train", "test", "all"), default="all",
         help="train/all 训练并在结束后测试；test 只评估已保存的最佳模型",
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--source-output-dir", type=Path, default=DEFAULT_SOURCE_OUTPUT)
+    parser.add_argument(
+        "--source-output-dir", type=Path, default=DEFAULT_SOURCE_OUTPUT,
+        help="U 实验输出目录，用于复用同一数据集的划分与输入归一化统计量",
+    )
     parser.add_argument(
         "--data-root", type=Path, default=DATA_ROOT,
         help="当前实验数据集根目录；支持原四方向与 hd/vl 八通道格式",

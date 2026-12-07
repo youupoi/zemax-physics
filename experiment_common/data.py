@@ -1,4 +1,4 @@
-"""监督与无监督实验共用的数据划分和归一化契约。"""
+"""U 与 B 实验共用的数据划分和归一化契约。"""
 
 import json
 from collections import Counter
@@ -151,7 +151,7 @@ def load_source_data_contract(source_output_dir, groups):
         elif current_root.name != Path(DATA_ROOT).name:
             raise ValueError(
                 "来源实验没有记录 data_root，无法确认其归一化统计量适用于当前数据集；"
-                "请先为该数据集运行 U1 并将其输出目录作为来源。"
+                "请先为该数据集运行 U，并将其输出目录作为来源。"
             )
         source_format = source_config.get("dataset_format")
         if source_format is not None and source_format != group_format(groups[0]):

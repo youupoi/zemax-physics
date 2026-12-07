@@ -1,20 +1,20 @@
-"""MSE-only baseline 配置；网络与优化器设置沿用 S1。"""
+"""B：仅使用真实波前 MSE 监督的基线配置。"""
 
 from pathlib import Path
 
-from supervised_experiment.config import (
-    BATCH as BATCH_SIZE,
-    CHECKPOINT_INTERVAL_STEPS,
-    EPOCHS,
-    FEATURES as MODEL_FEATURES,
-    LR as LEARNING_RATE,
-    MIN_DELTA as EARLY_STOP_MIN_DELTA,
-    PATIENCE as EARLY_STOP_PATIENCE,
-    WORKERS as NUM_WORKERS,
-)
+from config import MODEL_FEATURES
+from shape_experiment.config import DEFAULT_OUTPUT as DEFAULT_SOURCE_OUTPUT
 
 
-DEFAULT_OUTPUT = Path("experiments/B1_supervised_wavefront_mse_only_20261205")
-DEFAULT_SOURCE_OUTPUT = Path("experiments/S1_supervised_wavefront_mse_phy_tv_20261205")
+EPOCHS = 200
+BATCH_SIZE = 16
+CHECKPOINT_INTERVAL_STEPS = 25
+LEARNING_RATE = 1e-4
+EARLY_STOP_PATIENCE = 15
+EARLY_STOP_MIN_DELTA = 1e-6
+NUM_WORKERS = 0
+
+
+DEFAULT_OUTPUT = Path("experiments/B1_wavefront_mse_only_batch16_20261207")
 
 LAMBDA_MSE = 1.0

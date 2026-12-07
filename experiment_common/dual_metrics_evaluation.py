@@ -25,7 +25,6 @@ METRIC_KEYS = (
 
 LEGACY_MODEL_DATASET = {
     "U1_unsupervised_shape_pilot_float64_boundary_20261106": "dataset_unfixed",
-    "S1_supervised_wavefront_l1_phy_tv_20261113": "dataset_unfixed",
     "B1_supervised_wavefront_l1_only_20261115": "dataset_unfixed",
 }
 
@@ -111,22 +110,22 @@ def _as_optional_float(value):
     return float(value)
 
 
-def copy_u1_saved_dual_metrics(model_dir, expected_test_groups, output_dir, dataset_group_count):
-    """复用 U1 已保存的原始和去 piston 指标，并校验测试组顺序。"""
+def copy_u_saved_dual_metrics(model_dir, expected_test_groups, output_dir, dataset_group_count):
+    """复用 U 已保存的原始与形状对齐指标，并校验测试组顺序。"""
     model_dir = Path(model_dir)
     train_dir = model_dir / "training"
     metrics_path = train_dir / "test_shape_metrics.csv"
     summary_path = train_dir / "test_summary.json"
     if not metrics_path.is_file() or not summary_path.is_file():
         raise FileNotFoundError(
-            f"U1 已保存的双口径测试结果不完整：{metrics_path}、{summary_path}"
+            f"U 已保存的双口径测试结果不完整：{metrics_path}、{summary_path}"
         )
 
     with metrics_path.open("r", newline="", encoding="utf-8-sig") as stream:
         source_rows = list(csv.DictReader(stream))
     source_groups = [row.get("group") for row in source_rows]
     if source_groups != list(expected_test_groups):
-        raise ValueError("U1 已保存的测试 CSV 与当前 U1/S1/B1 测试组顺序不一致。")
+        raise ValueError("U 已保存的测试 CSV 与当前测试组顺序不一致。")
 
     required = {
         "rms_waves", "pv_error_waves", "mae_waves", "rms_ratio",
@@ -135,7 +134,7 @@ def copy_u1_saved_dual_metrics(model_dir, expected_test_groups, output_dir, data
     }
     missing = required.difference(source_rows[0].keys()) if source_rows else required
     if missing:
-        raise KeyError(f"U1 测试 CSV 缺少双口径指标列：{sorted(missing)}")
+        raise KeyError(f"U 测试 CSV 缺少双口径指标列：{sorted(missing)}")
 
     rows = []
     for source in source_rows:
@@ -159,10 +158,10 @@ def copy_u1_saved_dual_metrics(model_dir, expected_test_groups, output_dir, data
 
     saved_summary = _read_json(summary_path)
     if saved_summary.get("test_group_ids") != list(expected_test_groups):
-        raise ValueError("U1 test_summary.json 与当前测试组顺序不一致。")
+        raise ValueError("U test_summary.json 与当前测试组顺序不一致。")
     summary = _summarize_rows(rows)
     summary.update({
-        "model": "U1",
+        "model": "U",
         "metric_source": str(metrics_path.resolve()),
         "checkpoint": str((train_dir / "best_model.pth").resolve()),
         "best_epoch": saved_summary.get("best_epoch"),
@@ -173,8 +172,8 @@ def copy_u1_saved_dual_metrics(model_dir, expected_test_groups, output_dir, data
         "average_inference_time_per_sample_seconds": saved_summary.get(
             "average_inference_time_per_image_seconds"
         ),
-        "shape_gauge": "复用 U1 原测试结果：预测和 GT 分别减去各自的光瞳内均值",
-        "raw_gauge": "复用 U1 原测试结果：直接比较未作整体偏置校正的预测与 GT",
+        "shape_gauge": "复用 U 原测试结果：预测和 GT 分别减去各自的光瞳内均值",
+        "raw_gauge": "复用 U 原测试结果：直接比较未作整体偏置校正的预测与 GT",
         "rms_ratio_definition": "逐样本残差 RMS / 对应口径下 GT RMS，再对样本汇总",
     })
     _write_model_outputs(rows, summary, output_dir)
@@ -341,8 +340,8 @@ def evaluate_dataset_models(
     workers=0,
     device_name=None,
 ):
-    """在一个数据集上评估 U1/S1/B1，并写入独立、不可覆盖的输出目录。"""
-    required_models = {"U1", "S1", "B1"}
+    """在一个数据集上评估 U 与 B，并写入独立、不可覆盖的输出目录。"""
+    required_models = {"U", "B"}
     if set(model_dirs) != required_models:
         raise ValueError(f"model_dirs 必须且只能包含 {sorted(required_models)}。")
 
@@ -360,13 +359,13 @@ def evaluate_dataset_models(
 
     loaded_metadata = {}
     test_groups = None
-    for name in ("U1", "S1", "B1"):
+    for name in ("U", "B"):
         model_dir = Path(model_dirs[name])
         config_path = model_dir / "training" / "run_config.json"
         checkpoint_path = model_dir / "training" / "best_model.pth"
         split_path = model_dir / "split_manifest.json"
         required_paths = [config_path, split_path]
-        if name == "U1":
+        if name == "U":
             required_paths.extend([
                 model_dir / "training" / "best_model.pth",
                 model_dir / "training" / "test_shape_metrics.csv",
@@ -414,7 +413,7 @@ def evaluate_dataset_models(
         if test_groups is None:
             test_groups = list(current_test_groups)
         elif list(current_test_groups) != test_groups:
-            raise ValueError("U1、S1、B1 的测试组名称或顺序不一致，停止跨模型评估。")
+            raise ValueError("U、B 的测试组名称或顺序不一致，停止跨模型评估。")
         loaded_metadata[name] = {"checkpoint": str(checkpoint_path.resolve())}
 
     group_map = {group.name: group for group in groups}
@@ -436,24 +435,23 @@ def evaluate_dataset_models(
         raise FileExistsError(f"输出目录已存在，为避免覆盖结果而停止：{output_dir}")
     output_dir.mkdir(parents=True, exist_ok=False)
     summaries = {
-        "U1": copy_u1_saved_dual_metrics(
-            model_dir=model_dirs["U1"],
+        "U": copy_u_saved_dual_metrics(
+            model_dir=model_dirs["U"],
             expected_test_groups=test_groups,
-            output_dir=output_dir / "U1",
+            output_dir=output_dir / "U",
             dataset_group_count=len(groups),
         )
     }
-    for name in ("S1", "B1"):
-        summaries[name] = evaluate_checkpoint_dual_metrics(
-            model_name=name,
-            model_dir=model_dirs[name],
-            groups=groups,
-            expected_test_groups=test_groups,
-            output_dir=output_dir / name,
-            device=device,
-            batch_size=batch_size,
-            workers=workers,
-        )
+    summaries["B"] = evaluate_checkpoint_dual_metrics(
+        model_name="B",
+        model_dir=model_dirs["B"],
+        groups=groups,
+        expected_test_groups=test_groups,
+        output_dir=output_dir / "B",
+        device=device,
+        batch_size=batch_size,
+        workers=workers,
+    )
 
     combined = {
         "dataset_name": dataset_name,
