@@ -3,13 +3,15 @@
 import json
 import math
 import time
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 
 from config import RANDOM_SEED
 from dataset import (
-    FoucaultGroupDataset, group_format, load_index_batch, training_input_stats,
+    FoucaultGroupDataset, group_format, load_index_batch,
+    normalize_direction_codes, training_input_stats,
 )
 from experiment_common.data import load_split_manifest
 from experiment_common.losses import physics_mse_loss, zero_mean_pupil
@@ -22,7 +24,7 @@ from models import WavefrontUNet
 from physics import DifferentiableFoucaultPropagator
 from .config import (
     BATCH_SIZE, CONFIG_EPOCHS, EARLY_STOP_MIN_DELTA, EARLY_STOP_PATIENCE,
-    LAMBDA_PHY, LEARNING_RATE, MODEL_FEATURES, NUM_WORKERS,
+    FORWARD_MAE_TOL, LAMBDA_PHY, LEARNING_RATE, MODEL_FEATURES, NUM_WORKERS,
 )
 from .reporting import evaluate_test_set
 
@@ -44,7 +46,7 @@ def evaluate_unsupervised(model, loader, propagator, mask, device):
     return sum_phy / max(count, 1)
 
 
-def evaluate_saved_model(output_dir, groups):
+def evaluate_saved_model(output_dir, groups, direction_codes=None):
     """用已有最佳权重单独重算测试集，不进入训练或续训。"""
     train_dir = output_dir / "training"
     best_path = train_dir / "best_model.pth"
@@ -56,6 +58,11 @@ def evaluate_saved_model(output_dir, groups):
             raise FileNotFoundError(f"测试评估所需文件不存在：{path}")
 
     run_settings = json.loads(run_config_path.read_text(encoding="utf-8"))
+    saved_codes = run_settings.get("selected_direction_codes")
+    if direction_codes is None:
+        direction_codes = saved_codes
+    elif saved_codes is not None and list(direction_codes) != saved_codes:
+        raise ValueError("测试所选方向与训练检查点记录的方向配置不同。")
     split = json.loads(split_path.read_text(encoding="utf-8"))
     history = _load_training_history(log_path)
     if not history:
@@ -81,6 +88,7 @@ def evaluate_saved_model(output_dir, groups):
         float(run_settings["input_mean_train_only"]),
         float(run_settings["input_std_train_only"]),
         include_gt=True,
+        direction_codes=direction_codes,
     )
     test_loader = DataLoader(
         test_dataset, batch_size=1, shuffle=False,
@@ -106,12 +114,16 @@ def evaluate_saved_model(output_dir, groups):
 
 
 def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
-                       allow_resume=True, split_source=None):
+                       allow_resume=True, split_source=None, direction_codes=None,
+                       audit_summary_path=None, experiment_name=None):
     """仅使用物理强度 MSE 执行无监督波前形状训练。"""
     # 训练前要求物理前向审计通过，避免在生成模型与物理模型不一致时优化网络。
-    forward_summary = json.loads(
-        (output_dir / "forward_audit" / "forward_summary.json").read_text(encoding="utf-8")
+    direction_codes = normalize_direction_codes(direction_codes)
+    summary_path = (
+        output_dir / "forward_audit" / "forward_summary.json"
+        if audit_summary_path is None else audit_summary_path
     )
+    forward_summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
     if not forward_summary.get("audit_pass", False):
         raise RuntimeError("物理前向模型审计未通过，已停止训练以避免使用不匹配的物理模型。")
 
@@ -141,16 +153,25 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     propagator = DifferentiableFoucaultPropagator().to(device).eval()
     mask = propagator.mask[None, None].float().to(device)
     # 输入归一化统计量仅由训练组计算，避免验证集和测试集信息泄漏。
-    mean, std = training_input_stats(train_groups, propagator.mask)
-    train_dataset = FoucaultGroupDataset(train_groups, mean, std)
+    mean, std = training_input_stats(
+        train_groups, propagator.mask, direction_codes=direction_codes
+    )
+    train_dataset = FoucaultGroupDataset(
+        train_groups, mean, std, direction_codes=direction_codes
+    )
     input_channels = train_dataset.input_channels
     pin_memory = device.type == "cuda"
     val_loader = DataLoader(
-        FoucaultGroupDataset(val_groups, mean, std), batch_size=BATCH_SIZE,
+        FoucaultGroupDataset(
+            val_groups, mean, std, direction_codes=direction_codes
+        ), batch_size=BATCH_SIZE,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        FoucaultGroupDataset(test_groups, mean, std, include_gt=True), batch_size=1,
+        FoucaultGroupDataset(
+            test_groups, mean, std, include_gt=True,
+            direction_codes=direction_codes,
+        ), batch_size=1,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
 
@@ -166,7 +187,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     checkpoint_path = train_dir / "last_checkpoint.pth"
     log_path = train_dir / "training_log.csv"
 
-    experiment_name = "U2_unsupervised_physics_only"
+    experiment_name = experiment_name or "U2_unsupervised_physics_only"
     run_settings = {
         "experiment": experiment_name,
         "objective": "unsupervised wavefront-shape reconstruction with intensity MSE only; piston removed by pupil-mean gauge",
@@ -176,11 +197,22 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         "lambda_phy": LAMBDA_PHY,
         "lambda_physics_mse": LAMBDA_PHY,
         "epochs_requested": n_epochs,
+        "early_stop_patience": EARLY_STOP_PATIENCE,
+        "early_stop_min_delta": EARLY_STOP_MIN_DELTA,
         "batch_size": BATCH_SIZE,
         "checkpoint_interval_steps": int(checkpoint_interval),
         "learning_rate": LEARNING_RATE,
+        "optimizer": "AdamW",
         "model_features": MODEL_FEATURES,
+        "num_workers": NUM_WORKERS,
+        "forward_mae_tolerance": FORWARD_MAE_TOL,
         "input_channels": input_channels,
+        "selected_direction_codes": (
+            list(direction_codes) if direction_codes is not None else None
+        ),
+        "direction_code_names": {
+            "0": "hd", "1": "hu", "2": "vl", "3": "vr"
+        },
         "dataset_format": group_format(train_groups[0]),
         "data_root": str(train_groups[0].resolve().parent),
         "split_source": split_source_record,
@@ -227,7 +259,8 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             )
         for key in ("batch_size", "learning_rate", "model_features", "input_channels",
                     "dataset_format", "data_root", "lambda_phy",
-                    "input_mean_train_only", "input_std_train_only"):
+                    "input_mean_train_only", "input_std_train_only",
+                    "selected_direction_codes"):
             if key in old_settings and old_settings[key] != run_settings[key]:
                 raise ValueError(
                     f"无法继续训练：参数 {key} 已从 {old_settings[key]} 变为 {run_settings[key]}。"

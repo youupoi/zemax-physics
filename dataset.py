@@ -22,6 +22,42 @@ BIDIR_GROUP_FILES = (
     "knife_pos_vl.npy", "gt.npy", "mask.npy",
 )
 
+# 四个刀口方向的项目内固定编码；实验入口按代码筛选，不依赖文件通道顺序。
+DIRECTION_NAMES = {0: "hd", 1: "hu", 2: "vl", 3: "vr"}
+
+
+def normalize_direction_codes(direction_codes):
+    """校验并标准化方向代码序列；None 表示沿用文件中的全部通道顺序。"""
+    if direction_codes is None:
+        return None
+    codes = tuple(int(code) for code in direction_codes)
+    if not codes:
+        raise ValueError("方向代码列表不能为空。")
+    if len(set(codes)) != len(codes):
+        raise ValueError(f"方向代码不能重复：{codes}。")
+    invalid = [code for code in codes if code not in DIRECTION_NAMES]
+    if invalid:
+        raise ValueError(f"方向代码必须属于 0、1、2、3；无效值：{invalid}。")
+    return codes
+
+
+def _select_direction_channels(raw, pos, dirs, direction_codes, group_name):
+    """按明确的方向代码顺序选取阴影图、刀口位置和方向元数据。"""
+    codes = normalize_direction_codes(direction_codes)
+    if codes is None:
+        return raw, pos, dirs
+    indices = []
+    for code in codes:
+        matches = np.flatnonzero(dirs == code)
+        if matches.size != 1:
+            raise ValueError(
+                f"{group_name} 中方向代码 {code} 应恰好出现一次，"
+                f"实际出现 {matches.size} 次。"
+            )
+        indices.append(int(matches[0]))
+    index = np.asarray(indices, dtype=np.int64)
+    return raw[index], pos[index], dirs[index]
+
 
 def numeric_group_key(path):
     """按编号排序，使 group_2 排在 group_10 前；无法解析编号时按名称排序。"""
@@ -85,8 +121,8 @@ def group_input_channels(group):
     raise FileNotFoundError(f"数据组缺少已支持格式所需的文件：{group}")
 
 
-def load_group_measurements(group):
-    """读取并统一返回 (阴影图, 刀口位置, 方向代码)。"""
+def load_group_measurements(group, direction_codes=None):
+    """读取 (阴影图, 刀口位置, 方向代码)，可按方向代码及指定顺序筛选。"""
     group = Path(group)
     kind = group_format(group)
     if kind == "four_direction":
@@ -144,6 +180,9 @@ def load_group_measurements(group):
         )
     if np.any((dirs < 0) | (dirs > 3)):
         raise ValueError(f"{group.name} 的方向代码必须为 0、1、2 或 3。")
+    raw, pos, dirs = _select_direction_channels(
+        raw, pos, dirs, direction_codes, group.name
+    )
     return raw, pos, dirs
 
 
@@ -192,14 +231,19 @@ class FoucaultGroupDataset(Dataset):
     刀口位置保留 float64。GT 仅在显式指定 include_gt=True 时加载。
     """
 
-    def __init__(self, groups, input_mean=0.0, input_std=1.0, include_gt=False):
+    def __init__(self, groups, input_mean=0.0, input_std=1.0, include_gt=False,
+                 direction_codes=None):
         self.groups = [Path(group) for group in groups]
         if not self.groups:
             raise ValueError("数据组列表为空。")
         self.input_mean = float(input_mean)
         self.input_std = float(input_std)
         self.include_gt = bool(include_gt)
-        self.input_channels = group_input_channels(self.groups[0])
+        self.direction_codes = normalize_direction_codes(direction_codes)
+        self.input_channels = (
+            len(self.direction_codes) if self.direction_codes is not None
+            else group_input_channels(self.groups[0])
+        )
         if not np.isfinite(self.input_mean):
             raise ValueError("输入均值 input_mean 必须是有限数值。")
         if not np.isfinite(self.input_std) or self.input_std <= 0:
@@ -210,7 +254,9 @@ class FoucaultGroupDataset(Dataset):
 
     def __getitem__(self, index):
         group = self.groups[index]
-        raw, pos, dirs = load_group_measurements(group)
+        raw, pos, dirs = load_group_measurements(
+            group, direction_codes=self.direction_codes
+        )
         if raw.shape[0] != self.input_channels:
             raise ValueError(f"{group.name} 的通道数与当前数据集其他组不一致。")
         normalized = ((raw - self.input_mean) / self.input_std).astype(np.float32)
@@ -230,13 +276,18 @@ class FoucaultGroupDataset(Dataset):
 class WavefrontOnlyDataset(Dataset):
     """只读取归一化阴影图和波前标签，不返回物理传播元数据。"""
 
-    def __init__(self, groups, input_mean=0.0, input_std=1.0):
+    def __init__(self, groups, input_mean=0.0, input_std=1.0,
+                 direction_codes=None):
         self.groups = [Path(group) for group in groups]
         if not self.groups:
             raise ValueError("数据组列表为空。")
         self.input_mean = float(input_mean)
         self.input_std = float(input_std)
-        self.input_channels = group_input_channels(self.groups[0])
+        self.direction_codes = normalize_direction_codes(direction_codes)
+        self.input_channels = (
+            len(self.direction_codes) if self.direction_codes is not None
+            else group_input_channels(self.groups[0])
+        )
         if not np.isfinite(self.input_mean):
             raise ValueError("输入均值 input_mean 必须是有限数值。")
         if not np.isfinite(self.input_std) or self.input_std <= 0:
@@ -247,20 +298,24 @@ class WavefrontOnlyDataset(Dataset):
 
     def __getitem__(self, index):
         group = self.groups[index]
-        raw, _pos, _dirs = load_group_measurements(group)
+        raw, _pos, _dirs = load_group_measurements(
+            group, direction_codes=self.direction_codes
+        )
         normalized = ((raw - self.input_mean) / self.input_std).astype(np.float32)
         gt = load_group_ground_truth(group).astype(np.float32, copy=False)
         return torch.from_numpy(normalized), torch.from_numpy(gt[None]), group.name
 
 
-def training_input_stats(groups, mask):
+def training_input_stats(groups, mask, direction_codes=None):
     """仅用传入训练组的所有通道，计算光瞳内强度均值和标准差。"""
     total = 0
     sum_x = 0.0
     sum_x2 = 0.0
     mask_np = mask.cpu().numpy().astype(bool)
     for group in groups:
-        raw, _pos, _dirs = load_group_measurements(group)
+        raw, _pos, _dirs = load_group_measurements(
+            group, direction_codes=direction_codes
+        )
         values = raw[:, mask_np]
         sum_x += float(values.sum())
         sum_x2 += float(np.square(values).sum())
