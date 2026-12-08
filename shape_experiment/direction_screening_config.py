@@ -7,6 +7,12 @@ from dataset import DIRECTION_NAMES
 
 ALL_DIRECTION_CODES = (0, 1, 2, 3)
 
+# 方向筛选各配置共用同一个不带重启的余弦退火方案。
+LR_SCHEDULER_CONFIG = {
+    "name": "cosine_annealing",
+    "eta_min": 1e-6,
+}
+
 
 def _configuration_name(codes):
     """用稳定的方向代码及英文短名生成安全的目录名。"""

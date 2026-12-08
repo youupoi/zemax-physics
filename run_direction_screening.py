@@ -24,12 +24,14 @@ from shape_experiment.config import (
     FORWARD_MAE_TOL, LAMBDA_PHY, LEARNING_RATE, NUM_WORKERS,
 )
 from shape_experiment.direction_screening_config import (
-    CONFIG_SELECTIONS, configurations_for_selection,
+    CONFIG_SELECTIONS, LR_SCHEDULER_CONFIG, configurations_for_selection,
 )
 from shape_experiment.training import evaluate_saved_model, train_unsupervised
 
 
-DEFAULT_OUTPUT_ROOT = Path("experiments/U_direction_screening_dataset_fixed_20261207")
+DEFAULT_OUTPUT_ROOT = Path(
+    "experiments/U_direction_screening_dataset_fixed_20261207"
+)
 EXPECTED_DIRECTION_CODES = np.arange(4, dtype=np.int64)
 
 
@@ -206,7 +208,10 @@ def main():
         help="复用同一 dataset_fixed 的完整四方向审计目录或摘要 JSON",
     )
     parser.add_argument("--resume", action="store_true", help="要求每个所选配置均存在可续训检查点")
-    parser.add_argument("--fresh", action="store_true", help="从头开始且拒绝覆盖已有训练文件")
+    parser.add_argument(
+        "--fresh", action="store_true",
+        help="删除本次所选方向配置的旧结果并从头训练；保留共享前向审计",
+    )
     args = parser.parse_args()
 
     if args.resume and args.fresh:
@@ -242,7 +247,10 @@ def main():
         f"epochs={args.epochs or CONFIG_EPOCHS}, patience={EARLY_STOP_PATIENCE}, "
         f"min_delta={EARLY_STOP_MIN_DELTA:g}, lr={LEARNING_RATE:g}, "
         f"lambda_phy={LAMBDA_PHY:g}, batch_size={BATCH_SIZE}, "
-        f"num_workers={NUM_WORKERS}, forward_mae_tol={FORWARD_MAE_TOL:g}",
+        f"num_workers={NUM_WORKERS}, forward_mae_tol={FORWARD_MAE_TOL:g}, "
+        f"lr_scheduler=CosineAnnealingLR, "
+        f"T_max={args.epochs or CONFIG_EPOCHS}, "
+        f"eta_min={LR_SCHEDULER_CONFIG['eta_min']:g}",
         flush=True,
     )
 
@@ -265,6 +273,20 @@ def main():
 
     if args.reuse_split_from is not None:
         load_split_manifest(args.reuse_split_from, groups)
+
+    if args.fresh:
+        # 在任何配置开始训练前一次性清除所选配置，避免中途停止后剩余旧检查点
+        # 被误当作新余弦退火实验续训；共享前向审计位于根目录，保持不动。
+        for config_name in selected_configs:
+            output_dir = args.output_root / config_name
+            if output_dir.exists():
+                if output_dir.parent.resolve() != args.output_root.resolve():
+                    raise ValueError(f"拒绝清理输出根目录之外的路径：{output_dir}")
+                shutil.rmtree(output_dir)
+                print(
+                    f"已清除配置 {config_name} 的旧训练、测试和划分结果。",
+                    flush=True,
+                )
 
     for config_name, direction_codes in selected_configs.items():
         output_dir = args.output_root / config_name
@@ -296,12 +318,14 @@ def main():
                 direction_codes=direction_codes,
                 audit_summary_path=audit_path,
                 experiment_name=experiment_name,
+                lr_scheduler_config=LR_SCHEDULER_CONFIG,
             )
             if isinstance(result, dict) and result.get("interrupted"):
-                print(
-                    f"配置 {config_name} 中断；重运行相同命令可续训。",
-                    flush=True,
+                rerun_hint = (
+                    "再次运行时请移除 --fresh，程序会从检查点续训。"
+                    if args.fresh else "重运行相同命令即可从检查点续训。"
                 )
+                print(f"配置 {config_name} 中断；{rerun_hint}", flush=True)
                 return
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

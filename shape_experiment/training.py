@@ -68,6 +68,11 @@ def evaluate_saved_model(output_dir, groups, direction_codes=None):
     if not history:
         raise RuntimeError(f"训练日志为空，无法确定最佳轮次：{log_path}")
     best_record = min(history, key=lambda row: row["val_total"])
+    best_checkpoint = torch.load(best_path, map_location="cpu", weights_only=False)
+    # 训练用 min_delta 判断是否保存权重，因此实际 best checkpoint 可能不是
+    # CSV 中绝对最小 val_total 的轮次；测试摘要应报告保存权重对应的轮次与指标。
+    best_epoch = int(best_checkpoint.get("epoch", best_record["epoch"]))
+    best_val = float(best_checkpoint.get("val_total", best_record["val_total"]))
 
     groups_by_name = {group.name: group for group in groups}
     missing = [name for name in split.get("test", []) if name not in groups_by_name]
@@ -108,14 +113,15 @@ def evaluate_saved_model(output_dir, groups, direction_codes=None):
         pin_memory=device.type == "cuda",
         train_dir=train_dir,
         history=history,
-        best_val=float(best_record["val_total"]),
-        best_epoch=int(best_record["epoch"]),
+        best_val=best_val,
+        best_epoch=best_epoch,
     )
 
 
 def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                        allow_resume=True, split_source=None, direction_codes=None,
-                       audit_summary_path=None, experiment_name=None):
+                       audit_summary_path=None, experiment_name=None,
+                       lr_scheduler_config=None):
     """仅使用物理强度 MSE 执行无监督波前形状训练。"""
     # 训练前要求物理前向审计通过，避免在生成模型与物理模型不一致时优化网络。
     direction_codes = normalize_direction_codes(direction_codes)
@@ -183,6 +189,36 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
     n_epochs = int(epochs if epochs is not None else CONFIG_EPOCHS)
+    if lr_scheduler_config is None:
+        scheduler = None
+        scheduler_settings = {"name": "constant"}
+    else:
+        scheduler_config = dict(lr_scheduler_config)
+        scheduler_name = str(scheduler_config.get("name", "")).lower()
+        if scheduler_name not in ("cosine_annealing", "cosineannealinglr"):
+            raise ValueError(
+                f"不支持的学习率调度器：{scheduler_config.get('name')}。"
+            )
+        scheduler_t_max = int(scheduler_config.get("t_max", n_epochs))
+        scheduler_eta_min = float(scheduler_config.get("eta_min", 1e-6))
+        if scheduler_t_max < 1:
+            raise ValueError("CosineAnnealingLR 的 T_max 必须大于或等于 1。")
+        if scheduler_eta_min < 0 or scheduler_eta_min > LEARNING_RATE:
+            raise ValueError(
+                "CosineAnnealingLR 的 eta_min 必须在 [0, 初始学习率] 范围内。"
+            )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=scheduler_t_max, eta_min=scheduler_eta_min
+        )
+        scheduler_settings = {
+            "name": "CosineAnnealingLR",
+            "t_max_epochs": scheduler_t_max,
+            "eta_min": scheduler_eta_min,
+        }
+    log_fields = None if scheduler is None else (
+        "epoch", "train_total", "train_physics_mse", "val_total",
+        "val_physics_mse", "learning_rate", "epoch_seconds",
+    )
     train_dir = output_dir / "training"
     train_dir.mkdir(parents=True, exist_ok=True)
     best_path = train_dir / "best_model.pth"
@@ -205,6 +241,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         "checkpoint_interval_steps": int(checkpoint_interval),
         "learning_rate": LEARNING_RATE,
         "optimizer": "AdamW",
+        "lr_scheduler": scheduler_settings,
         "model_features": MODEL_FEATURES,
         "num_workers": NUM_WORKERS,
         "forward_mae_tolerance": FORWARD_MAE_TOL,
@@ -250,6 +287,10 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         # load_state_dict 会将模型与优化器状态放到各自参数所在的设备。
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         old_settings = checkpoint.get("run_config", {})
+        if old_settings.get("lr_scheduler", {"name": "constant"}) != scheduler_settings:
+            raise ValueError(
+                "检查点的学习率策略与当前实验不一致；请使用 --fresh 从头开始。"
+            )
         if old_settings.get("loss_mode") != run_settings["loss_mode"]:
             raise ValueError(
                 "该检查点不是当前 U 物理 MSE-only 实验，不能续训；"
@@ -271,6 +312,14 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         model.load_state_dict(checkpoint["model_state_dict"])
         if "optimizer_state_dict" in checkpoint:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        if scheduler is not None:
+            scheduler_state = checkpoint.get("scheduler_state_dict")
+            if scheduler_state is None:
+                raise ValueError(
+                    "余弦退火实验检查点缺少调度器状态，不能精确续训；"
+                    "请使用 --fresh 从头开始。"
+                )
+            scheduler.load_state_dict(scheduler_state)
 
         if checkpoint.get("format_version") == 2:
             start_epoch = int(checkpoint["epoch"])
@@ -309,7 +358,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             f"检查点已存在：{checkpoint_path}。若要从头开始，请指定其他 --output-dir。"
         )
 
-    _write_training_log(log_path, history)
+    _write_training_log(log_path, history, fields=log_fields)
     (train_dir / "run_config.json").write_text(
         json.dumps(run_settings, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -327,6 +376,9 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             "epoch_elapsed_seconds": float(elapsed_before),
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": (
+                None if scheduler is None else scheduler.state_dict()
+            ),
             "best_val": float(best_val),
             "best_epoch": int(best_epoch),
             "stale": int(stale),
@@ -354,6 +406,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             save_latest(epoch, next_batch_idx, epoch_order, epoch_phy_sum,
                         epoch_n_seen, epoch_elapsed_before_resume)
             epoch_start = time.perf_counter()
+            epoch_learning_rate = float(optimizer.param_groups[0]["lr"])
             model.train()
             for batch_idx in range(next_batch_idx, batches_per_epoch):
                 # 根据已保存的 epoch 顺序取批次，保证续训不会重新随机排列样本。
@@ -407,8 +460,11 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 "epoch": epoch, "train_total": train_total,
                 "train_physics_mse": train_phy,
                 "val_total": val_total,
-                "val_physics_mse": val_phy, "epoch_seconds": elapsed,
+                "val_physics_mse": val_phy,
+                "epoch_seconds": elapsed,
             }
+            if scheduler is not None:
+                record["learning_rate"] = epoch_learning_rate
             history.append(record)
 
             # 仅根据验证总损失更新最佳模型和早停计数。
@@ -429,14 +485,18 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             print(
                 f"第 {epoch}/{n_epochs} 轮 | 训练物理 MSE={train_phy:.7g}，"
                 f"验证物理 MSE={val_phy:.7g}，"
-                f"总损失={val_total:.7g} | 用时 {elapsed:.1f} 秒",
+                f"总损失={val_total:.7g}"
+                f"{f'，学习率={epoch_learning_rate:.7g}' if scheduler is not None else ''}"
+                f" | 用时 {elapsed:.1f} 秒",
                 flush=True,
             )
 
             # 当前 epoch 完成后保存下一个 epoch 的起点，续训时不会重复该轮。
+            if scheduler is not None:
+                scheduler.step()
             next_epoch = epoch + 1
             save_latest(next_epoch, 0, None, 0.0, 0, 0.0)
-            _write_training_log(log_path, history)
+            _write_training_log(log_path, history, fields=log_fields)
             epoch = next_epoch
             epoch_order = None
             next_batch_idx = 0
