@@ -237,6 +237,8 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         "epochs_requested": n_epochs,
         "early_stop_patience": EARLY_STOP_PATIENCE,
         "early_stop_min_delta": EARLY_STOP_MIN_DELTA,
+        "best_checkpoint_rule": "save whenever validation loss reaches a new raw minimum",
+        "early_stopping_rule": "reset patience only when improvement exceeds early_stop_min_delta",
         "batch_size": BATCH_SIZE,
         "checkpoint_interval_steps": int(checkpoint_interval),
         "learning_rate": LEARNING_RATE,
@@ -271,6 +273,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
 
     best_val = float("inf")
     best_epoch = 0
+    early_stop_best_val = float("inf")
     stale = 0
     global_step = 0
     history = []
@@ -330,6 +333,9 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             global_step = int(checkpoint.get("global_step", 0))
             best_val = float(checkpoint.get("best_val", float("inf")))
             best_epoch = int(checkpoint.get("best_epoch", 0))
+            early_stop_best_val = float(
+                checkpoint.get("early_stop_best_val", best_val)
+            )
             stale = int(checkpoint.get("stale", 0))
             history = checkpoint.get("history", [])
             epoch_phy_sum = float(checkpoint.get("epoch_phy_sum", 0.0))
@@ -346,6 +352,9 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             start_epoch = completed_epoch + 1
             best_val = float(checkpoint.get("best_val_total", float("inf")))
             best_epoch = int(checkpoint.get("best_epoch", completed_epoch))
+            early_stop_best_val = float(
+                checkpoint.get("early_stop_best_val", best_val)
+            )
             stale = int(checkpoint.get("stale_epochs", 0))
             history = _load_training_history(log_path)
             global_step = completed_epoch * math.ceil(len(train_dataset) / BATCH_SIZE)
@@ -381,6 +390,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
             ),
             "best_val": float(best_val),
             "best_epoch": int(best_epoch),
+            "early_stop_best_val": float(early_stop_best_val),
             "stale": int(stale),
             "history": history,
             "rng_state": _capture_rng_state(),
@@ -467,11 +477,10 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                 record["learning_rate"] = epoch_learning_rate
             history.append(record)
 
-            # 仅根据验证总损失更新最佳模型和早停计数。
-            if val_total < best_val - EARLY_STOP_MIN_DELTA:
+            # 最佳模型保留历史最低验证损失；早停只在改善超过 min_delta 时重置。
+            if val_total < best_val:
                 best_val = val_total
                 best_epoch = epoch
-                stale = 0
                 _atomic_torch_save({
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
@@ -479,6 +488,10 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                     "val_physics_mse": val_phy,
                     "run_config": run_settings,
                 }, best_path)
+
+            if val_total < early_stop_best_val - EARLY_STOP_MIN_DELTA:
+                early_stop_best_val = val_total
+                stale = 0
             else:
                 stale += 1
 

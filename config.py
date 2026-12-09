@@ -19,4 +19,4 @@ TEST_RATIO = 0.1
 # U-Net 的输入/输出通道数和基础特征宽度。
 INPUT_CHANNELS = 4       # 四个方向的阴影图通道
 OUTPUT_CHANNELS = 1      # 单通道波前图
-MODEL_FEATURES = 48      # U-Net 首层特征通道数
+MODEL_FEATURES = 32      # U-Net 首层特征通道数
