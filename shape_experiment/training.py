@@ -94,6 +94,7 @@ def evaluate_saved_model(output_dir, groups, direction_codes=None):
         float(run_settings["input_std_train_only"]),
         include_gt=True,
         direction_codes=direction_codes,
+        cut_indices=run_settings.get("selected_cut_indices"),
     )
     test_loader = DataLoader(
         test_dataset, batch_size=1, shuffle=False,
@@ -120,6 +121,7 @@ def evaluate_saved_model(output_dir, groups, direction_codes=None):
 
 def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
                        allow_resume=True, split_source=None, direction_codes=None,
+                       cut_indices=None,
                        audit_summary_path=None, experiment_name=None,
                        lr_scheduler_config=None):
     """仅使用物理强度 MSE 执行无监督波前形状训练。"""
@@ -162,16 +164,16 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
     mask = propagator.mask[None, None].float().to(device)
     # 输入归一化统计量仅由训练组计算，避免验证集和测试集信息泄漏。
     mean, std = training_input_stats(
-        train_groups, propagator.mask, direction_codes=direction_codes
+        train_groups, propagator.mask, direction_codes=direction_codes, cut_indices=cut_indices
     )
     train_dataset = FoucaultGroupDataset(
-        train_groups, mean, std, direction_codes=direction_codes
+        train_groups, mean, std, direction_codes=direction_codes, cut_indices=cut_indices
     )
     input_channels = train_dataset.input_channels
     pin_memory = device.type == "cuda"
     val_loader = DataLoader(
         FoucaultGroupDataset(
-            val_groups, mean, std, direction_codes=direction_codes
+            val_groups, mean, std, direction_codes=direction_codes, cut_indices=cut_indices
         ), batch_size=BATCH_SIZE,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
@@ -179,6 +181,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         FoucaultGroupDataset(
             test_groups, mean, std, include_gt=True,
             direction_codes=direction_codes,
+            cut_indices=cut_indices,
         ), batch_size=1,
         shuffle=False, num_workers=NUM_WORKERS, pin_memory=pin_memory,
     )
@@ -251,6 +254,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         "selected_direction_codes": (
             list(direction_codes) if direction_codes is not None else None
         ),
+        "selected_cut_indices": list(cut_indices) if cut_indices is not None else None,
         "direction_code_names": {
             "0": "hd", "1": "hu", "2": "vl", "3": "vr"
         },
@@ -306,7 +310,7 @@ def train_unsupervised(output_dir, groups, epochs=None, checkpoint_interval=25,
         for key in ("batch_size", "learning_rate", "model_features", "input_channels",
                     "dataset_format", "data_root", "lambda_phy",
                     "input_mean_train_only", "input_std_train_only",
-                    "selected_direction_codes"):
+                    "selected_direction_codes", "selected_cut_indices"):
             if key in old_settings and old_settings[key] != run_settings[key]:
                 raise ValueError(
                     f"无法继续训练：参数 {key} 已从 {old_settings[key]} 变为 {run_settings[key]}。"

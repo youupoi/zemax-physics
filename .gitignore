@@ -1,8 +1,5 @@
 # 数据集相关
-dataset_unfixed/
-dataset_fixed/
-dataset_unfixed_bidir/
-
+dataset_*/
 # 实验输出相关
 experiments/
 /wavefront*
@@ -14,3 +11,4 @@ experiments/
 # 环境相关
 .vscode/
 __pycache__/
+*.remote.txt

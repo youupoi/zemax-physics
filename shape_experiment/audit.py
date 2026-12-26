@@ -148,6 +148,8 @@ def forward_audit(output_dir, groups):
         "channel_layout": (
             "channels 0-3: hd (direction 0); channels 4-7: vl (direction 2)"
             if data_format == "bidir_hd_vl"
+            else "channels ordered by direction code, then left/zero/right occurrence"
+            if data_format == "multicut_four_direction"
             else "channel order and direction codes are read from dir_idx.npy"
         ),
         "group_masks_checked": group_masks_checked,

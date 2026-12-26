@@ -71,6 +71,10 @@ def group_format(group):
     """返回组目录的数据格式；不完整目录返回 None。"""
     group = Path(group)
     if all((group / filename).is_file() for filename in GROUP_FILES):
+        # 多刀口格式以方向代码的重复次数区分，旧四方向格式保持不变。
+        dirs = np.load(group / "dir_idx.npy", allow_pickle=False, mmap_mode="r")
+        if dirs.shape == (12,):
+            return "multicut_four_direction"
         return "four_direction"
     if all((group / filename).is_file() for filename in BIDIR_GROUP_FILES):
         return "bidir_hd_vl"
@@ -116,29 +120,32 @@ def group_input_channels(group):
     kind = group_format(group)
     if kind == "four_direction":
         return 4
+    if kind == "multicut_four_direction":
+        return 12
     if kind == "bidir_hd_vl":
         return 8
     raise FileNotFoundError(f"数据组缺少已支持格式所需的文件：{group}")
 
 
-def load_group_measurements(group, direction_codes=None):
+def load_group_measurements(group, direction_codes=None, cut_indices=None):
     """读取 (阴影图, 刀口位置, 方向代码)，可按方向代码及指定顺序筛选。"""
     group = Path(group)
     kind = group_format(group)
-    if kind == "four_direction":
+    if kind in ("four_direction", "multicut_four_direction"):
         raw = load_array(group, "inputs.npy")
         pos = load_array(group, "knife_pos.npy")
         dirs_saved = load_array(group, "dir_idx.npy")
         if not np.issubdtype(dirs_saved.dtype, np.integer):
             raise TypeError(f"{group / 'dir_idx.npy'} 必须保存为整数方向代码。")
         dirs = dirs_saved.astype(np.int64, copy=False)
-        if raw.ndim != 3 or raw.shape[0] != 4:
+        channels = 12 if kind == "multicut_four_direction" else 4
+        if raw.ndim != 3 or raw.shape[0] != channels:
             raise ValueError(
-                f"{group / 'inputs.npy'} 应为 (4,{N},{N})，当前为 {raw.shape}。"
+                f"{group / 'inputs.npy'} 应为 ({channels},{N},{N})，当前为 {raw.shape}。"
             )
-        if pos.shape != (4,) or dirs.shape != (4,):
+        if pos.shape != (channels,) or dirs.shape != (channels,):
             raise ValueError(
-                f"{group.name} 的 knife_pos.npy 和 dir_idx.npy 应均为 (4,)。"
+                f"{group.name} 的 knife_pos.npy 和 dir_idx.npy 应均为 ({channels},)。"
             )
     elif kind == "bidir_hd_vl":
         hd = load_array(group, "inputs_hd.npy")
@@ -180,9 +187,30 @@ def load_group_measurements(group, direction_codes=None):
         )
     if np.any((dirs < 0) | (dirs > 3)):
         raise ValueError(f"{group.name} 的方向代码必须为 0、1、2 或 3。")
-    raw, pos, dirs = _select_direction_channels(
-        raw, pos, dirs, direction_codes, group.name
-    )
+    if kind == "multicut_four_direction":
+        # 每个方向在文件中出现的顺序必须为左侧、零、右侧。
+        # 不使用位置的正负号推断左右，避免混淆不同方向的坐标符号。
+        codes = normalize_direction_codes(direction_codes) or (0, 1, 2, 3)
+        cuts = (0, 1, 2) if cut_indices is None else tuple(cut_indices)
+        if not cuts or len(set(cuts)) != len(cuts) or any(c not in (0, 1, 2) for c in cuts):
+            raise ValueError(f"刀口序号必须从 0、1、2 中选取且不能重复：{cuts}。")
+        indices = []
+        for code in range(4):
+            matches = np.flatnonzero(dirs == code)
+            if len(matches) != 3 or pos[matches[1]] != 0 or np.any(pos[matches[[0, 2]]] == 0):
+                raise ValueError(
+                    f"{group.name} 方向 {code} 必须出现三次，顺序为左侧、0、右侧，"
+                    f"实际位置 {pos[matches].tolist()}。"
+                )
+            if code in codes:
+                indices.extend(int(matches[c]) for c in cuts)
+        # 输出顺序固定为方向代码顺序，每个方向内部按所选刀口序号排列。
+        index = np.asarray(indices, dtype=np.int64)
+        raw, pos, dirs = raw[index], pos[index], dirs[index]
+    else:
+        if cut_indices is not None:
+            raise ValueError(f"{group.name} 不支持多刀口序号筛选。")
+        raw, pos, dirs = _select_direction_channels(raw, pos, dirs, direction_codes, group.name)
     return raw, pos, dirs
 
 
@@ -232,7 +260,7 @@ class FoucaultGroupDataset(Dataset):
     """
 
     def __init__(self, groups, input_mean=0.0, input_std=1.0, include_gt=False,
-                 direction_codes=None):
+                 direction_codes=None, cut_indices=None):
         self.groups = [Path(group) for group in groups]
         if not self.groups:
             raise ValueError("数据组列表为空。")
@@ -240,7 +268,10 @@ class FoucaultGroupDataset(Dataset):
         self.input_std = float(input_std)
         self.include_gt = bool(include_gt)
         self.direction_codes = normalize_direction_codes(direction_codes)
+        self.cut_indices = tuple(cut_indices) if cut_indices is not None else None
         self.input_channels = (
+            len(self.direction_codes or (0, 1, 2, 3)) * len(self.cut_indices or (0, 1, 2))
+            if group_format(self.groups[0]) == "multicut_four_direction" else
             len(self.direction_codes) if self.direction_codes is not None
             else group_input_channels(self.groups[0])
         )
@@ -255,7 +286,7 @@ class FoucaultGroupDataset(Dataset):
     def __getitem__(self, index):
         group = self.groups[index]
         raw, pos, dirs = load_group_measurements(
-            group, direction_codes=self.direction_codes
+            group, direction_codes=self.direction_codes, cut_indices=self.cut_indices
         )
         if raw.shape[0] != self.input_channels:
             raise ValueError(f"{group.name} 的通道数与当前数据集其他组不一致。")
@@ -306,7 +337,7 @@ class WavefrontOnlyDataset(Dataset):
         return torch.from_numpy(normalized), torch.from_numpy(gt[None]), group.name
 
 
-def training_input_stats(groups, mask, direction_codes=None):
+def training_input_stats(groups, mask, direction_codes=None, cut_indices=None):
     """仅用传入训练组的所有通道，计算光瞳内强度均值和标准差。"""
     total = 0
     sum_x = 0.0
@@ -314,7 +345,7 @@ def training_input_stats(groups, mask, direction_codes=None):
     mask_np = mask.cpu().numpy().astype(bool)
     for group in groups:
         raw, _pos, _dirs = load_group_measurements(
-            group, direction_codes=direction_codes
+            group, direction_codes=direction_codes, cut_indices=cut_indices
         )
         values = raw[:, mask_np]
         sum_x += float(values.sum())
